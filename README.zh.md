@@ -78,7 +78,6 @@ P2L_BENCH_DIR=/path/to/models cargo test --release bench_real_collection -- --ig
 
 - **Windows**：
   - **安装程序**：运行 `p2l-player-v*-windows-<arch>-setup.exe`（自动关联 `.p2lrt`、`.moc3`、`.qdpreview`，注册 `.model3.json` 的「打开方式」，并添加资源管理器文件夹右键「使用 p2l-player 浏览模型目录」）。
-  - **WinGet**：`winget install tsunehimatoi.p2l-player`
   - **便携版**：解压 `p2l-player-v*-windows-<arch>.zip` 直接运行 `p2l-player.exe`。
 - **macOS**：打开 `p2l-player-v*-macos-universal.dmg`，将 `p2l-player.app` 拖入 `/Applications`（自动注册 `.p2lrt`、`.moc3`、`.qdpreview`、`.model3.json` 及文件夹的 Finder 关联）。
 - **Linux**：解压 `p2l-player-v*-linux-<arch>.tar.gz` 后执行 `./install-desktop.sh`（无需 root，注册桌面入口、MIME 关联及 `~/.local/bin/p2l-player`；卸载运行 `./install-desktop.sh --uninstall`）。

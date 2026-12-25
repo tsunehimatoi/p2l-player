@@ -78,7 +78,6 @@ Download prebuilt packages from [GitHub Releases](https://github.com/tsunehimato
 
 - **Windows**:
   - **Installer**: Run `p2l-player-v*-windows-<arch>-setup.exe` (associates `.p2lrt`, `.moc3`, `.qdpreview`, registers **Open With** for `.model3.json`, and adds Explorer folder right-click **Browse Live2D Models with p2l-player**).
-  - **WinGet**: `winget install tsunehimatoi.p2l-player`
   - **Portable**: Extract `p2l-player-v*-windows-<arch>.zip` and run `p2l-player.exe`.
 - **macOS**: Open `p2l-player-v*-macos-universal.dmg` and drag `p2l-player.app` to `/Applications` (registers Finder document & folder associations for `.p2lrt`, `.moc3`, `.qdpreview`, `.model3.json`, and folders).
 - **Linux**: Extract `p2l-player-v*-linux-<arch>.tar.gz` and run `./install-desktop.sh` (installs desktop entry, MIME associations, and `~/.local/bin/p2l-player` without root; run `./install-desktop.sh --uninstall` to remove).

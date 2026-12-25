@@ -69,7 +69,6 @@ P2L_BENCH_DIR=/path/to/models cargo test --release bench_real_collection -- --ig
 
 - **Windows**：
   - インストーラー：`p2l-player-v*-windows-<arch>-setup.exe`（`.p2lrt` / `.moc3` / `.qdpreview` の関連付け、`.model3.json` の「プログラムから開く」、フォルダ右クリック「p2l-player で閲覧」を自動登録）
-  - WinGet：`winget install tsunehimatoi.p2l-player`
   - ポータブル版：`p2l-player-v*-windows-<arch>.zip`
 - **macOS**：`p2l-player-v*-macos-universal.dmg` を開き `/Applications` へドラッグ（Finder に `.p2lrt` / `.moc3` / `.qdpreview` / `.model3.json` / フォルダを登録）。
 - **Linux**：`p2l-player-v*-linux-<arch>.tar.gz` を展開し `./install-desktop.sh` を実行（デスクトップエントリ・MIME 関連付け・`~/.local/bin/p2l-player` を登録、`./install-desktop.sh --uninstall` で解除）。
