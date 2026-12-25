@@ -5,7 +5,16 @@ on:
     branches: [master, main]
   pull_request:
     branches: [master, main]
+  schedule:
+    # Weekly full ARM64 + desktop matrix verification (Sundays 04:30 UTC)
+    - cron: '30 4 * * 0'
   workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Include ARM64 runners (Windows ARM64 & Linux aarch64)"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -33,9 +42,10 @@ jobs:
           test -f LICENSE
           grep -q "MIT License" LICENSE
 
-      - name: Verify README relative links
+      - name: Verify README relative links & WinGet generator tests
         shell: bash
         run: |
+          python3 -m unittest discover -s packaging/winget -p 'test_*.py'
           python3 - <<'PY'
           import pathlib, re, sys
           root = pathlib.Path(".")
@@ -58,24 +68,14 @@ jobs:
 
   build-and-test:
     name: Build & Test (${{ matrix.name }})
+    # Avoid competing with release.yml on chore(release) commits; run ARM64 on schedule/manual full_matrix.
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release):')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: Windows x64
-            runner: windows-latest
-          - name: Windows ARM64
-            runner: windows-11-arm
-          - name: macOS arm64
-            runner: macos-15
-          - name: macOS x86_64
-            runner: macos-15-intel
-          - name: Linux x86_64
-            runner: ubuntu-22.04
-          - name: Linux aarch64
-            runner: ubuntu-22.04-arm
+        include: ${{ fromJson((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_matrix)) && '[{"name":"Windows x64","runner":"windows-latest"},{"name":"Linux x86_64","runner":"ubuntu-22.04"},{"name":"macOS arm64 (+ Intel check)","runner":"macos-15"},{"name":"Windows ARM64","runner":"windows-11-arm"},{"name":"Linux aarch64","runner":"ubuntu-22.04-arm"}]' || '[{"name":"Windows x64","runner":"windows-latest"},{"name":"Linux x86_64","runner":"ubuntu-22.04"},{"name":"macOS arm64 (+ Intel check)","runner":"macos-15"}]') }}
     steps:
       - uses: actions/checkout@v7
 
@@ -102,6 +102,12 @@ jobs:
 
       - name: Build release binary
         run: cargo build --locked --release
+
+      - name: Cross-check macOS Intel target (x86_64-apple-darwin)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo check --locked --target x86_64-apple-darwin
 
       - name: Smoke test & verify precompiled shaders (Windows)
         if: runner.os == 'Windows'
