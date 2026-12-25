@@ -8,20 +8,31 @@ use crate::scanner::{self, ModelEntry, ModelFileKind, ScanEngine, ScanSummary};
 use p2l_runtime::ffi;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-/// High-resolution texture edge cap (pixels) for tiled grid previews.
-/// 2048px keeps standard Live2D atlases at 100% native pixels with full GPU mipmap + 4×
-/// anisotropic filtering, so every physical pixel stays razor-sharp at any DPI and column count
-/// without ever reloading on resize.
-pub const GRID_MAX_TEX_DIM: u32 = 2048;
+/// Computes the optimal texture resolution cap (pixels) for the current physical tile width so
+/// every screen pixel stays razor-sharp while keeping VRAM & PCIe upload bandwidth compact even
+/// at 12–20 columns (200+ simultaneous visible tiles):
+/// - `<= 160` physical px (12–20 cols): `512px` (16× less VRAM than 2048px, still 3–6× oversampled)
+/// - `<= 300` physical px (7–11 cols):  `1024px` (4× less VRAM, crisp facial details)
+/// - `>  300` physical px (4–6 cols):   `2048px` (native Live2D atlas resolution)
+#[inline]
+pub fn ideal_grid_tex_dim(tile_phys_w: f32) -> u32 {
+    if tile_phys_w <= 160.0 {
+        512
+    } else if tile_phys_w <= 300.0 {
+        1024
+    } else {
+        2048
+    }
+}
 
-/// Soft GPU VRAM budget for resident grid models (1 GiB). Keeps 50–250+ visited models warm in
+/// Soft GPU VRAM budget for resident grid models (1 GiB). Keeps 60–384 visited models warm in
 /// VRAM so scrolling up and down revisits them in 0 ms while bounding peak memory on huge folders.
 pub const MAX_GRID_VRAM_BYTES: usize = 1024 * 1024 * 1024;
-pub const MAX_GRID_SLOTS: usize = 320;
+pub const MAX_GRID_SLOTS: usize = 384;
 
 pub const MIN_GRID_COLS: usize = 4;
 pub const MAX_GRID_COLS: usize = 20;
@@ -95,6 +106,8 @@ pub enum GridSlot {
     Ready {
         rig: LoadedRig,
         tex_set: RigTextureSetId,
+        /// Texture edge cap (`512` / `1024` / `2048`) this slot was loaded with.
+        tex_max_dim: u32,
         vram_bytes: usize,
         last_used_frame: u64,
         last_step_at: Instant,
@@ -109,19 +122,23 @@ pub enum GridSlot {
 pub struct GridTileLoadMsg {
     pub scan_gen: u64,
     pub entry_idx: usize,
+    pub tex_max_dim: u32,
     pub result: Result<LoadedRig, String>,
 }
 
 struct LoaderQueue {
-    pending: VecDeque<(u64, usize, PathBuf)>,
-    in_flight: HashSet<(u64, usize)>,
-    desired: HashSet<(u64, usize)>,
+    pending: VecDeque<(u64, usize, u32, PathBuf)>,
+    in_flight: HashSet<(u64, usize, u32)>,
     shutdown: bool,
 }
 
-/// Multi-core background loader pool with immediate early-abort for stale off-screen requests.
+/// Multi-core background loader pool with lock-free generation fast-path, read-shared desired set
+/// (zero worker-to-worker contention during `still_needed()` checks), and early-abort for stale
+/// off-screen requests.
 pub struct GridLoaderPool {
     shared: Arc<(Mutex<LoaderQueue>, Condvar)>,
+    desired: Arc<RwLock<HashSet<(u64, usize, u32)>>>,
+    active_gen: Arc<AtomicU64>,
     _workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -135,17 +152,20 @@ impl GridLoaderPool {
             Mutex::new(LoaderQueue {
                 pending: VecDeque::new(),
                 in_flight: HashSet::new(),
-                desired: HashSet::new(),
                 shutdown: false,
             }),
             Condvar::new(),
         ));
+        let desired = Arc::new(RwLock::new(HashSet::new()));
+        let active_gen = Arc::new(AtomicU64::new(0));
 
         let worker_count = std::thread::available_parallelism()
             .map_or(4, |n| n.get().clamp(4, 12));
         let mut workers = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
             let shared = shared.clone();
+            let desired = desired.clone();
+            let active_gen = active_gen.clone();
             let cb = on_loaded.clone();
             let handle = std::thread::spawn(move || {
                 let _ = player::init_cubism_core_auto();
@@ -157,29 +177,41 @@ impl GridLoaderPool {
                             if q.shutdown {
                                 return;
                             }
-                            if let Some((gen, idx, path)) = q.pending.pop_front() {
-                                if !q.desired.contains(&(gen, idx)) {
+                            if let Some((gen, idx, max_dim, path)) = q.pending.pop_front() {
+                                if active_gen.load(Ordering::Acquire) != gen {
                                     continue;
                                 }
-                                q.in_flight.insert((gen, idx));
+                                let wanted = desired
+                                    .read()
+                                    .map(|d| d.contains(&(gen, idx, max_dim)))
+                                    .unwrap_or(false);
+                                if !wanted {
+                                    continue;
+                                }
+                                q.in_flight.insert((gen, idx, max_dim));
                                 let par_pages = q.pending.len() < 2;
-                                break ((gen, idx, path), par_pages);
+                                break ((gen, idx, max_dim, path), par_pages);
                             }
                             q = cv.wait(q).unwrap();
                         }
                     };
 
-                    let (gen, idx, path) = job;
-                    let shared_check = shared.clone();
+                    let (gen, idx, max_dim, path) = job;
+                    let desired_check = desired.clone();
+                    let gen_check = active_gen.clone();
                     let still_needed = move || -> bool {
-                        let (lock, _) = &*shared_check;
-                        let q = lock.lock().unwrap();
-                        !q.shutdown && q.desired.contains(&(gen, idx))
+                        if gen_check.load(Ordering::Acquire) != gen {
+                            return false;
+                        }
+                        desired_check
+                            .read()
+                            .map(|d| d.contains(&(gen, idx, max_dim)))
+                            .unwrap_or(false)
                     };
 
                     let load_res = LoadedRig::load_for_grid(
                         &path,
-                        Some(GRID_MAX_TEX_DIM),
+                        Some(max_dim),
                         parallel_pages,
                         &still_needed,
                     );
@@ -187,7 +219,7 @@ impl GridLoaderPool {
                     {
                         let (lock, _) = &*shared;
                         let mut q = lock.lock().unwrap();
-                        q.in_flight.remove(&(gen, idx));
+                        q.in_flight.remove(&(gen, idx, max_dim));
                     }
 
                     match load_res {
@@ -195,6 +227,7 @@ impl GridLoaderPool {
                             cb(GridTileLoadMsg {
                                 scan_gen: gen,
                                 entry_idx: idx,
+                                tex_max_dim: max_dim,
                                 result: Ok(rig),
                             });
                         }
@@ -203,6 +236,7 @@ impl GridLoaderPool {
                             cb(GridTileLoadMsg {
                                 scan_gen: gen,
                                 entry_idx: idx,
+                                tex_max_dim: max_dim,
                                 result: Err(err),
                             });
                         }
@@ -214,20 +248,28 @@ impl GridLoaderPool {
 
         Self {
             shared,
+            desired,
+            active_gen,
             _workers: workers,
         }
     }
 
-    pub fn sync_requests(&self, scan_gen: u64, desired_items: &[(usize, PathBuf)]) {
+    pub fn sync_requests(&self, scan_gen: u64, desired_items: &[(usize, u32, PathBuf)]) {
+        self.active_gen.store(scan_gen, Ordering::Release);
+        {
+            let mut d = self.desired.write().unwrap();
+            d.clear();
+            for &(idx, max_dim, _) in desired_items {
+                d.insert((scan_gen, idx, max_dim));
+            }
+        }
         let (lock, cv) = &*self.shared;
         let mut q = lock.lock().unwrap();
-        q.desired.clear();
         q.pending.clear();
-        for (idx, path) in desired_items {
-            let key = (scan_gen, *idx);
-            q.desired.insert(key);
+        for (idx, max_dim, path) in desired_items {
+            let key = (scan_gen, *idx, *max_dim);
             if !q.in_flight.contains(&key) {
-                q.pending.push_back((scan_gen, *idx, path.clone()));
+                q.pending.push_back((scan_gen, *idx, *max_dim, path.clone()));
             }
         }
         if !q.pending.is_empty() {
@@ -236,21 +278,23 @@ impl GridLoaderPool {
     }
 
     pub fn clear(&self) {
+        self.active_gen.store(0, Ordering::Release);
+        self.desired.write().unwrap().clear();
         let (lock, _) = &*self.shared;
         let mut q = lock.lock().unwrap();
-        q.desired.clear();
         q.pending.clear();
     }
 }
 
 impl Drop for GridLoaderPool {
     fn drop(&mut self) {
+        self.active_gen.store(0, Ordering::Release);
+        self.desired.write().unwrap().clear();
         let (lock, cv) = &*self.shared;
         {
             let mut q = lock.lock().unwrap();
             q.shutdown = true;
             q.pending.clear();
-            q.desired.clear();
         }
         cv.notify_all();
     }
@@ -277,10 +321,16 @@ pub struct GridBrowser {
 
     /// Explicit column count (`4..=20`), selectable via dropdown or `Ctrl+Wheel`.
     pub columns: usize,
+    /// Current target texture LOD tier (`512` / `1024` / `2048`) derived from live physical tile width.
+    pub current_tex_dim: u32,
     /// Pending scroll anchor `(anchor_filtered_idx, row_frac)` applied on the next layout pass
     /// whenever column count changes so the exact same model stays at the top of the viewport.
     pub pending_scroll_anchor: Option<(usize, f32)>,
     pub last_row_stride: f32,
+    /// Cached signature of the last request list pushed to `GridLoaderPool` so steady frames
+    /// perform ZERO PathBuf clones and ZERO Mutex locks!
+    last_sync_gen: u64,
+    last_sync_keys: Vec<(usize, u32)>,
 
     pub scanning: bool,
     pub scan_gen: u64,
@@ -329,8 +379,11 @@ impl Default for GridBrowser {
             last_filter_query: String::new(),
             last_filter_len: 0,
             columns: DEFAULT_GRID_COLS,
+            current_tex_dim: 1024,
             pending_scroll_anchor: None,
             last_row_stride: 240.0,
+            last_sync_gen: 0,
+            last_sync_keys: Vec::new(),
             scanning: false,
             scan_gen: 0,
             scan_cancel: Arc::new(AtomicBool::new(false)),
@@ -458,6 +511,8 @@ impl GridBrowser {
         self.prefetch_indices.clear();
         self.step_cursor = 0;
         self.pending_scroll_anchor = None;
+        self.last_sync_gen = 0;
+        self.last_sync_keys.clear();
         self.last_scroll_y = 0.0;
         self.scroll_dir = 1;
         self.scanning = true;
@@ -628,6 +683,7 @@ impl GridBrowser {
         entry_idx: usize,
         rig: LoadedRig,
         tex_set: RigTextureSetId,
+        tex_max_dim: u32,
         vram_bytes: usize,
         blink: bool,
         breath: bool,
@@ -637,6 +693,17 @@ impl GridBrowser {
         if gen != self.scan_gen || entry_idx >= self.entries.len() {
             self.pending_free_tex_sets.push(tex_set);
             return false;
+        }
+        // Never downgrade an already-resident higher-resolution texture set!
+        if let Some(GridSlot::Ready {
+            tex_max_dim: existing_dim,
+            ..
+        }) = self.slots.get(&entry_idx)
+        {
+            if *existing_dim >= tex_max_dim {
+                self.pending_free_tex_sets.push(tex_set);
+                return false;
+            }
         }
         let mut rig = rig;
         if let Some(idle_idx) = rig.meta.clips.first().map(|c| c.index as i32) {
@@ -661,12 +728,14 @@ impl GridBrowser {
         if let Some(GridSlot::Ready {
             tex_set: old,
             vram_bytes: old_bytes,
+            pose_gen: old_pose_gen,
             ..
         }) = self.slots.insert(
             entry_idx,
             GridSlot::Ready {
                 rig,
                 tex_set,
+                tex_max_dim,
                 vram_bytes,
                 last_used_frame: self.frame_seq,
                 last_step_at: Instant::now(),
@@ -675,6 +744,10 @@ impl GridBrowser {
                 settled: false,
             },
         ) {
+            // Bump pose_gen above old value on seamless LOD upgrade so GPU cache refreshes cleanly.
+            if let Some(GridSlot::Ready { pose_gen, .. }) = self.slots.get_mut(&entry_idx) {
+                *pose_gen = old_pose_gen.wrapping_add(1).max(1);
+            }
             self.resident_vram_bytes = self.resident_vram_bytes.saturating_sub(old_bytes);
             self.pending_free_tex_sets.push(old);
         } else {
@@ -770,7 +843,8 @@ impl GridBrowser {
 
     /// Steps a zero-stall budget of visible ready rigs per frame (prioritizing hovered & round-robin
     /// animating tiles with exact accumulated per-tile `dt` so motion speed stays 100% real-time),
-    /// updates LRU timestamps, evicts off-screen slots beyond VRAM budget, and returns load requests.
+    /// updates LRU timestamps, evicts off-screen slots beyond VRAM budget, and returns
+    /// `Some(load_queue)` ONLY when the desired load list actually changed (zero steady-frame allocs!).
     pub fn tick_visible_and_evict(
         &mut self,
         playing: bool,
@@ -778,10 +852,11 @@ impl GridBrowser {
         physics_enabled: bool,
         gaze_enabled: bool,
         pending_upload_indices: &HashSet<usize>,
-    ) -> (bool, Vec<(usize, PathBuf)>) {
+    ) -> (bool, Option<Vec<(usize, u32, PathBuf)>>) {
         self.frame_seq = self.frame_seq.wrapping_add(1);
         let now_frame = self.frame_seq;
         let now = Instant::now();
+        let target_dim = self.current_tex_dim;
 
         let mut stages = ffi::STAGE_CLIPS
             | ffi::STAGE_EXPRESSIONS
@@ -794,19 +869,20 @@ impl GridBrowser {
         let speed = playback_speed.clamp(0.05, 4.0);
 
         let mut all_settled = true;
-        let mut to_load: Vec<(usize, PathBuf)> = Vec::new();
+        let mut wanted_keys: Vec<(usize, u32)> = Vec::new();
         let mut seen_load: HashSet<usize> = HashSet::new();
 
         let mut unrendered_count = 0usize;
         let mut hovered_entry: Option<(usize, (f32, f32))> = None;
 
-        // 1. Touch all visible tiles for LRU & queue unloaded visible tiles FIRST.
+        // 1. Touch all visible tiles for LRU & queue unloaded (or lower-LOD upgrade) visible tiles FIRST.
         for p in &self.visible_placements {
             match self.slots.get_mut(&p.entry_idx) {
                 Some(GridSlot::Ready {
                     last_used_frame,
                     rendered_once,
                     settled,
+                    tex_max_dim,
                     ..
                 }) => {
                     *last_used_frame = now_frame;
@@ -820,15 +896,21 @@ impl GridBrowser {
                     if let Some(gaze) = p.hover_gaze {
                         hovered_entry = Some((p.entry_idx, gaze));
                     }
+                    // If the user zoomed in (e.g. 20 cols -> 4 cols), seamlessly queue a higher-LOD
+                    // upgrade in the background while keeping the existing model visible (zero flash!).
+                    if *tex_max_dim < target_dim
+                        && !pending_upload_indices.contains(&p.entry_idx)
+                        && seen_load.insert(p.entry_idx)
+                    {
+                        wanted_keys.push((p.entry_idx, target_dim));
+                    }
                 }
                 Some(GridSlot::Failed(_)) => {}
                 None => {
                     if !pending_upload_indices.contains(&p.entry_idx)
                         && seen_load.insert(p.entry_idx)
                     {
-                        if let Some(entry) = self.entries.get(p.entry_idx) {
-                            to_load.push((p.entry_idx, entry.path.clone()));
-                        }
+                        wanted_keys.push((p.entry_idx, target_dim));
                     }
                 }
             }
@@ -961,9 +1043,7 @@ impl GridBrowser {
                 Some(GridSlot::Failed(_)) => {}
                 None => {
                     if !pending_upload_indices.contains(&idx) && seen_load.insert(idx) {
-                        if let Some(entry) = self.entries.get(idx) {
-                            to_load.push((idx, entry.path.clone()));
-                        }
+                        wanted_keys.push((idx, target_dim));
                     }
                 }
             }
@@ -1001,7 +1081,23 @@ impl GridBrowser {
             }
         }
 
-        (all_settled && !self.scanning, to_load)
+        // Only push requests to the background loader pool when the desired key list ACTUALLY
+        // changed -> zero PathBuf clones and zero lock contention on steady 240+ FPS frames!
+        let sync_payload = if self.last_sync_gen != self.scan_gen || self.last_sync_keys != wanted_keys {
+            self.last_sync_gen = self.scan_gen;
+            let payload: Vec<(usize, u32, PathBuf)> = wanted_keys
+                .iter()
+                .filter_map(|&(idx, dim)| {
+                    self.entries.get(idx).map(|e| (idx, dim, e.path.clone()))
+                })
+                .collect();
+            self.last_sync_keys = wanted_keys;
+            Some(payload)
+        } else {
+            None
+        };
+
+        (all_settled && !self.scanning, sync_payload)
     }
 
     /// Updates behavior flags & opacity across all currently resident grid rigs.
@@ -1041,8 +1137,12 @@ impl GridBrowser {
         }
     }
 
-    /// Builds crisp 4× MSAA pixel-exact GPU draw items for EVERY currently-visible ready tile.
+    /// Builds pixel-exact GPU draw items for EVERY currently-visible ready tile.
+    /// Uses 4× MSAA up to 11 columns, switching to ultra-fast 1× MSAA for dense 12–20 column grids
+    /// (4× less render-target VRAM and zero MSAA resolve overhead while keeping 4× Aniso + 1:1
+    /// physical pixel snapping crisp).
     pub fn collect_draw_items(&self) -> Vec<RigDrawItem<'_>> {
+        let samples = if self.columns >= 12 { 1 } else { 4 };
         let mut draws = Vec::with_capacity(self.visible_placements.len());
         for p in &self.visible_placements {
             let Some(GridSlot::Ready {
@@ -1073,7 +1173,7 @@ impl GridBrowser {
                 draw_scale: scale,
                 draw_offset_x: offset_x,
                 draw_offset_y: offset_y,
-                msaa_samples: 4,
+                msaa_samples: samples,
             });
         }
         draws

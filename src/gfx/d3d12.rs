@@ -285,6 +285,10 @@ pub struct D3d12Renderer {
     next_tex_set_id: u64,
     cached_rig_tex_ptr: u64,
 
+    // Reusable barrier scratch buffers (zero per-frame heap allocs & zero COM refcount churn).
+    barriers_to_srv: Vec<D3D12_RESOURCE_BARRIER>,
+    barriers_to_common: Vec<D3D12_RESOURCE_BARRIER>,
+
     // egui texture atlas
     egui_textures: HashMap<egui::TextureId, EguiTex>,
 
@@ -370,6 +374,8 @@ impl D3d12Renderer {
             texture_sets: HashMap::new(),
             next_tex_set_id: 1,
             cached_rig_tex_ptr: 0,
+            barriers_to_srv: Vec::new(),
+            barriers_to_common: Vec::new(),
             egui_textures: HashMap::new(),
             width: w,
             height: h,
@@ -997,32 +1003,34 @@ impl D3d12Renderer {
             }
         }
 
-        // 4. Composite zero-copy p2l_gpu rig target(s) onto backbuffer with batched barriers.
+        // 4. Composite zero-copy p2l_gpu rig target(s) onto backbuffer with zero-alloc batched barriers.
         if !blit_jobs.is_empty() {
-            let mut to_srv = Vec::with_capacity(blit_jobs.len());
-            let mut to_common = Vec::with_capacity(blit_jobs.len());
+            self.barriers_to_srv.clear();
+            self.barriers_to_common.clear();
             for job in &blit_jobs {
-                let borrowed: ManuallyDrop<ID3D12Resource> =
-                    unsafe { ManuallyDrop::new(ID3D12Resource::from_raw(job.native_tex as *mut _)) };
-                let res_clone: ID3D12Resource = (*borrowed).clone();
-                to_srv.push(D3D12_RESOURCE_BARRIER {
+                // Safety: every `job.native_tex` is owned by `self.p2l_target` or `self.tile_cache`
+                // and remains alive for the full duration of this command list. Storing inside
+                // `ManuallyDrop` avoids 400+ COM AddRef/Release atomics per frame at 20 columns.
+                let res_srv: ID3D12Resource = unsafe { ID3D12Resource::from_raw(job.native_tex as *mut _) };
+                let res_common: ID3D12Resource = unsafe { ID3D12Resource::from_raw(job.native_tex as *mut _) };
+                self.barriers_to_srv.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
                         Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                            pResource: ManuallyDrop::new(Some(res_clone.clone())),
+                            pResource: ManuallyDrop::new(Some(res_srv)),
                             Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                             StateBefore: D3D12_RESOURCE_STATE_COMMON,
                             StateAfter: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                         }),
                     },
                 });
-                to_common.push(D3D12_RESOURCE_BARRIER {
+                self.barriers_to_common.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
                         Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                            pResource: ManuallyDrop::new(Some(res_clone)),
+                            pResource: ManuallyDrop::new(Some(res_common)),
                             Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                             StateBefore: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                             StateAfter: D3D12_RESOURCE_STATE_COMMON,
@@ -1032,7 +1040,7 @@ impl D3d12Renderer {
             }
 
             unsafe {
-                self.cmd_list.ResourceBarrier(&to_srv);
+                self.cmd_list.ResourceBarrier(&self.barriers_to_srv);
                 self.cmd_list.SetPipelineState(&self.pso_blit);
                 for job in &blit_jobs {
                     let tile_vp = D3D12_VIEWPORT {
@@ -1061,17 +1069,14 @@ impl D3d12Renderer {
                         .SetGraphicsRootDescriptorTable(1, self.srv_gpu_handle(job.srv_slot));
                     self.cmd_list.DrawInstanced(3, 1, 0, 0);
                 }
-                self.cmd_list.ResourceBarrier(&to_common);
+                self.cmd_list.ResourceBarrier(&self.barriers_to_common);
                 self.cmd_list.RSSetViewports(&[vp]);
                 self.cmd_list.RSSetScissorRects(&[full_sc]);
             }
 
-            for b in to_srv.into_iter().chain(to_common) {
-                unsafe {
-                    let trans = ManuallyDrop::into_inner(b.Anonymous.Transition);
-                    drop(ManuallyDrop::into_inner(trans.pResource));
-                }
-            }
+            // `ManuallyDrop` entries do not release the borrowed COM pointers on `clear()`.
+            self.barriers_to_srv.clear();
+            self.barriers_to_common.clear();
         }
 
         // 5. Render egui HUD & panels on top.

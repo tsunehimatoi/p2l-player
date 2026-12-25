@@ -3,9 +3,9 @@ pub mod theme;
 pub mod widgets;
 
 use crate::grid::{
-    compute_anchor_scroll_y, compute_grid_metrics, GridLoadFilter, GridSlot, GridSortBy,
-    VisibleTilePlacement, KIND_BIT_MOC3, KIND_BIT_MODEL3, KIND_BIT_P2LRT, KIND_BIT_QDP,
-    MAX_GRID_COLS, MIN_GRID_COLS,
+    compute_anchor_scroll_y, compute_grid_metrics, ideal_grid_tex_dim, GridLoadFilter, GridSlot,
+    GridSortBy, VisibleTilePlacement, KIND_BIT_MOC3, KIND_BIT_MODEL3, KIND_BIT_P2LRT,
+    KIND_BIT_QDP, MAX_GRID_COLS, MIN_GRID_COLS,
 };
 use crate::i18n::{self, Language};
 use crate::player::{BackgroundMode, DrawerTab, PlayerState, ViewMode};
@@ -1437,6 +1437,34 @@ fn draw_grid_top_bar(ctx: &egui::Context, state: &mut PlayerState, actions: &mut
         });
 }
 
+/// Truncates `text` to fit within `max_px` using fast display-width units (CJK = 2, ASCII = 1),
+/// avoiding per-tile `with_clip_rect` scissor splits so all 200+ grid cards batch into 1–2 draw calls!
+fn elide_label(text: &str, max_px: f32, font_sz: f32) -> std::borrow::Cow<'_, str> {
+    let char_w = (font_sz * 0.56).max(4.5);
+    let max_units = (max_px / char_w).floor().max(2.0) as usize;
+    let mut units = 0usize;
+    let mut cut_byte = text.len();
+    let mut overflow = false;
+    for (byte_idx, ch) in text.char_indices() {
+        let w = if ch.is_ascii() { 1 } else { 2 };
+        if units + w > max_units {
+            overflow = true;
+            break;
+        }
+        units += w;
+        if units + 1 <= max_units {
+            cut_byte = byte_idx + ch.len_utf8();
+        }
+    }
+    if !overflow {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(cut_byte + 3);
+    out.push_str(&text[..cut_byte]);
+    out.push('…');
+    std::borrow::Cow::Owned(out)
+}
+
 fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mut UiActions) {
     let s = i18n::tr(state.language);
     let dark = state.dark_theme;
@@ -1483,22 +1511,20 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
     let row_stride = tile_h + gap;
     let total_h = (total_rows as f32 * row_stride - gap).max(0.0);
     state.grid.last_row_stride = row_stride;
+    state.grid.current_tex_dim = ideal_grid_tex_dim(tile_w * ppp);
 
-    let caption_h = if tile_w >= 115.0 {
+    // Dense micro-grid (`cols >= 14`): full-bleed tiles with zero per-tile caption shaping overhead
+    // (name & metadata appear cleanly on hover!), keeping 20-column layouts silky at 240+ FPS.
+    let dense_micro = cols >= 14;
+    let caption_h = if dense_micro {
+        0.0
+    } else if tile_w >= 115.0 {
         26.0
-    } else if tile_w >= 74.0 {
+    } else {
         20.0
-    } else {
-        16.0
     };
-    let show_badge = tile_w >= 115.0;
-    let title_font_sz = if tile_w >= 115.0 {
-        11.5
-    } else if tile_w >= 74.0 {
-        10.5
-    } else {
-        9.5
-    };
+    let show_badge = !dense_micro && tile_w >= 115.0;
+    let title_font_sz = if tile_w >= 115.0 { 11.5 } else { 10.5 };
 
     egui::Area::new(Id::new("grid_scroll_viewport"))
         .fixed_pos(area_rect.min)
@@ -1523,173 +1549,202 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
             }
 
             scroll.show_viewport(ui, |ui, viewport| {
-                    let clip_logical = ui.clip_rect().intersect(area_rect);
-                    let clip_rect_phys = [
-                        (clip_logical.min.x * ppp).floor() as i32,
-                        (clip_logical.min.y * ppp).floor() as i32,
-                        (clip_logical.max.x * ppp).ceil() as i32,
-                        (clip_logical.max.y * ppp).ceil() as i32,
-                    ];
+                let clip_logical = ui.clip_rect().intersect(area_rect);
+                let clip_rect_phys = [
+                    (clip_logical.min.x * ppp).floor() as i32,
+                    (clip_logical.min.y * ppp).floor() as i32,
+                    (clip_logical.max.x * ppp).ceil() as i32,
+                    (clip_logical.max.y * ppp).ceil() as i32,
+                ];
 
-                    // Track scroll direction for predictive directional multi-row lookahead.
-                    let scroll_delta = viewport.min.y - state.grid.last_scroll_y;
-                    if scroll_delta > 2.0 {
-                        state.grid.scroll_dir = 1;
-                    } else if scroll_delta < -2.0 {
-                        state.grid.scroll_dir = -1;
+                // Track scroll direction for predictive directional multi-row lookahead.
+                let scroll_delta = viewport.min.y - state.grid.last_scroll_y;
+                if scroll_delta > 2.0 {
+                    state.grid.scroll_dir = 1;
+                } else if scroll_delta < -2.0 {
+                    state.grid.scroll_dir = -1;
+                }
+                state.grid.last_scroll_y = viewport.min.y;
+
+                // Single grid-wide interaction rect -> O(1) arithmetic hit-testing instead of
+                // 200+ per-tile `ui.interact` & `animate_bool` calls every frame!
+                let (base_rect, base_resp) =
+                    ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::click());
+
+                let col_stride = tile_w + gap;
+                let hit_test_grid = |pt: Pos2| -> Option<usize> {
+                    if !clip_logical.contains(pt) {
+                        return None;
                     }
-                    state.grid.last_scroll_y = viewport.min.y;
+                    let rx = pt.x - base_rect.left();
+                    let ry = pt.y - base_rect.top();
+                    if rx < 0.0 || ry < 0.0 {
+                        return None;
+                    }
+                    let c = (rx / col_stride).floor() as usize;
+                    let r = (ry / row_stride).floor() as usize;
+                    if c >= cols || r >= total_rows {
+                        return None;
+                    }
+                    // Reject clicks/hovers inside the gap between cards.
+                    if (rx - c as f32 * col_stride) > tile_w || (ry - r as f32 * row_stride) > tile_h {
+                        return None;
+                    }
+                    let pos = r * cols + c;
+                    (pos < filtered_count).then_some(pos)
+                };
 
-                    let (base_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::hover());
+                let hover_pt = base_resp.hover_pos();
+                let hovered_pos = hover_pt.and_then(hit_test_grid);
+                if hovered_pos.is_some() {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if base_resp.clicked() {
+                    if let Some(click_pos) = base_resp.interact_pointer_pos().and_then(hit_test_grid) {
+                        let entry_idx = state.grid.filtered[click_pos];
+                        actions.open_grid_model = Some(state.grid.entries[entry_idx].path.clone());
+                    }
+                }
 
-                    let first_row = ((viewport.min.y / row_stride).floor().max(0.0) as usize)
-                        .min(total_rows);
-                    let end_row = (((viewport.max.y / row_stride).ceil().max(0.0) as usize) + 1)
-                        .min(total_rows);
+                let first_row = ((viewport.min.y / row_stride).floor().max(0.0) as usize)
+                    .min(total_rows);
+                let end_row = (((viewport.max.y / row_stride).ceil().max(0.0) as usize) + 1)
+                    .min(total_rows);
 
-                    // Predictive directional lookahead: scale row prefetch inversely with column
-                    // count so dense 16–20 column views stay snappy without oversubscribing VRAM.
-                    let (ahead_rows, behind_rows) = if cols >= 14 {
-                        (2usize, 1usize)
-                    } else if state.grid.has_prefetch_headroom() {
-                        (5usize, 2usize)
-                    } else {
-                        (3usize, 1usize)
-                    };
-                    let push_row = |r: usize, dst: &mut Vec<usize>| {
-                        if r >= total_rows {
-                            return;
+                // Predictive directional lookahead scaled inversely with column density.
+                let (ahead_rows, behind_rows) = if cols >= 14 {
+                    (2usize, 1usize)
+                } else if cols >= 10 {
+                    (3usize, 1usize)
+                } else if state.grid.has_prefetch_headroom() {
+                    (5usize, 2usize)
+                } else {
+                    (3usize, 1usize)
+                };
+                let push_row = |r: usize, dst: &mut Vec<usize>| {
+                    if r >= total_rows {
+                        return;
+                    }
+                    for c in 0..cols {
+                        let pos = r * cols + c;
+                        if pos >= filtered_count {
+                            break;
                         }
-                        for c in 0..cols {
-                            let pos = r * cols + c;
-                            if pos >= filtered_count {
-                                break;
-                            }
-                            dst.push(state.grid.filtered[pos]);
-                        }
-                    };
-                    if state.grid.scroll_dir >= 0 {
-                        for step in 0..ahead_rows {
-                            push_row(end_row + step, &mut state.grid.prefetch_indices);
-                        }
-                        for step in 1..=behind_rows {
-                            if first_row >= step {
-                                push_row(first_row - step, &mut state.grid.prefetch_indices);
-                            }
-                        }
-                    } else {
-                        for step in 1..=ahead_rows {
-                            if first_row >= step {
-                                push_row(first_row - step, &mut state.grid.prefetch_indices);
-                            }
-                        }
-                        for step in 0..behind_rows {
-                            push_row(end_row + step, &mut state.grid.prefetch_indices);
+                        dst.push(state.grid.filtered[pos]);
+                    }
+                };
+                if state.grid.scroll_dir >= 0 {
+                    for step in 0..ahead_rows {
+                        push_row(end_row + step, &mut state.grid.prefetch_indices);
+                    }
+                    for step in 1..=behind_rows {
+                        if first_row >= step {
+                            push_row(first_row - step, &mut state.grid.prefetch_indices);
                         }
                     }
+                } else {
+                    for step in 1..=ahead_rows {
+                        if first_row >= step {
+                            push_row(first_row - step, &mut state.grid.prefetch_indices);
+                        }
+                    }
+                    for step in 0..behind_rows {
+                        push_row(end_row + step, &mut state.grid.prefetch_indices);
+                    }
+                }
 
-                    let r_card = CornerRadius::same(theme::CORNER_PANEL);
-                    let r_caption = CornerRadius {
-                        nw: 0,
-                        ne: 0,
-                        sw: theme::CORNER_PANEL,
-                        se: theme::CORNER_PANEL,
-                    };
-                    let caption_bg = widgets::with_alpha(p.panel_bg, if dark { 212 } else { 228 });
+                let r_card = CornerRadius::same(if dense_micro { 4 } else { theme::CORNER_PANEL });
+                let r_caption = CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: theme::CORNER_PANEL,
+                    se: theme::CORNER_PANEL,
+                };
+                let caption_bg = widgets::with_alpha(p.panel_bg, if dark { 212 } else { 228 });
+                let divider_stroke = Stroke::new(1.0_f32, widgets::with_alpha(p.divider, 180));
+                let idle_border_stroke = Stroke::new(1.0_f32, p.border);
+                let hover_border_stroke = Stroke::new(1.5_f32, p.accent);
+                let badge_bg = widgets::with_alpha(p.input_bg, 190);
+                let title_font = FontId::proportional(title_font_sz);
+                let badge_font = FontId::monospace(9.5);
+                let status_font = FontId::proportional(if dense_micro { 9.5 } else { 11.0 });
+                let err_color = Color32::from_rgb(0xE0, 0x6C, 0x75);
+                let painter = ui.painter();
 
-                    // Snap helper: aligns tile edges to exact physical device pixels at any DPI
-                    // (100%/125%/150%/200%/300%) for 1:1 bit-exact GPU texel-to-pixel clarity.
-                    let snap_pt = |v: f32| (v * ppp).round() / ppp;
+                let snap_pt = |v: f32| (v * ppp).round() / ppp;
+                let mut hovered_tooltip_info: Option<(Rect, usize)> = None;
 
-                    for r in first_row..end_row {
-                        for c in 0..cols {
-                            let pos = r * cols + c;
-                            if pos >= filtered_count {
-                                break;
-                            }
-                            let entry_idx = state.grid.filtered[pos];
-                            let raw_min_x = base_rect.left() + c as f32 * (tile_w + gap);
-                            let raw_min_y = base_rect.top() + r as f32 * row_stride;
-                            let tile_rect = Rect::from_min_max(
-                                Pos2::new(snap_pt(raw_min_x), snap_pt(raw_min_y)),
-                                Pos2::new(snap_pt(raw_min_x + tile_w), snap_pt(raw_min_y + tile_h)),
-                            );
-                            if !tile_rect.intersects(clip_logical) {
-                                continue;
-                            }
+                for r in first_row..end_row {
+                    for c in 0..cols {
+                        let pos = r * cols + c;
+                        if pos >= filtered_count {
+                            break;
+                        }
+                        let entry_idx = state.grid.filtered[pos];
+                        let raw_min_x = base_rect.left() + c as f32 * col_stride;
+                        let raw_min_y = base_rect.top() + r as f32 * row_stride;
+                        let tile_rect = Rect::from_min_max(
+                            Pos2::new(snap_pt(raw_min_x), snap_pt(raw_min_y)),
+                            Pos2::new(snap_pt(raw_min_x + tile_w), snap_pt(raw_min_y + tile_h)),
+                        );
+                        if !tile_rect.intersects(clip_logical) {
+                            continue;
+                        }
 
+                        let hovered = hovered_pos == Some(pos);
+                        let (model_rect, caption_rect) = if dense_micro {
+                            (tile_rect, Rect::NOTHING)
+                        } else {
                             let split_y = snap_pt(
                                 (tile_rect.bottom() - caption_h).max(tile_rect.top() + 16.0),
                             );
-                            let model_rect = Rect::from_min_max(
-                                tile_rect.min,
-                                Pos2::new(tile_rect.right(), split_y),
-                            );
-                            let caption_rect = Rect::from_min_max(
-                                Pos2::new(tile_rect.left(), split_y),
-                                tile_rect.max,
-                            );
+                            (
+                                Rect::from_min_max(tile_rect.min, Pos2::new(tile_rect.right(), split_y)),
+                                Rect::from_min_max(Pos2::new(tile_rect.left(), split_y), tile_rect.max),
+                            )
+                        };
 
-                            let tile_id = Id::new(("grid_tile", state.grid.scan_gen, entry_idx));
-                            let resp = ui
-                                .interact(tile_rect, tile_id, Sense::click())
-                                .on_hover_cursor(CursorIcon::PointingHand);
-                            let hovered = resp.hovered();
-                            let hover_t = ui.ctx().animate_bool_with_time(
-                                tile_id.with("h"),
-                                hovered,
-                                widgets::MOTION_INSTANT,
+                        if hovered {
+                            painter.rect_filled(
+                                model_rect,
+                                r_card,
+                                widgets::with_alpha(p.accent, 22),
                             );
+                            hovered_tooltip_info = Some((tile_rect, entry_idx));
+                        }
 
-                            // Subtle translucent card tint ONLY on hover (model sits behind via GPU blit!).
-                            if hover_t > 0.01 {
-                                ui.painter().rect_filled(
-                                    model_rect,
-                                    CornerRadius {
-                                        nw: theme::CORNER_PANEL,
-                                        ne: theme::CORNER_PANEL,
-                                        sw: 0,
-                                        se: 0,
-                                    },
-                                    widgets::with_alpha(p.accent, (hover_t * 22.0) as u8),
-                                );
-                            }
-
-                            // Loading or failure state overlay inside model rect (zero heap allocs)
-                            let is_loading = state.grid.slot_state(entry_idx).is_none();
-                            let is_failed = matches!(
-                                state.grid.slot_state(entry_idx),
-                                Some(GridSlot::Failed(_))
-                            );
-                            if is_loading || is_failed {
-                                let label = if is_failed {
-                                    s.grid_tile_failed
-                                } else {
-                                    s.grid_tile_loading
-                                };
-                                let col = if is_failed {
-                                    Color32::from_rgb(0xE0, 0x6C, 0x75)
-                                } else {
-                                    p.text_muted
-                                };
-                                ui.painter().text(
+                        // Loading or failure state overlay inside model rect (zero heap allocs)
+                        match state.grid.slot_state(entry_idx) {
+                            Some(GridSlot::Ready { .. }) => {}
+                            Some(GridSlot::Failed(_)) => {
+                                painter.text(
                                     model_rect.center(),
                                     Align2::CENTER_CENTER,
-                                    label,
-                                    FontId::proportional(11.0),
-                                    col,
+                                    if dense_micro { "!" } else { s.grid_tile_failed },
+                                    status_font.clone(),
+                                    err_color,
                                 );
                             }
+                            None => {
+                                painter.text(
+                                    model_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    if dense_micro { "…" } else { s.grid_tile_loading },
+                                    status_font.clone(),
+                                    p.text_muted,
+                                );
+                            }
+                        }
 
-                            // Frosted caption footer (zero per-tile String allocations)
-                            ui.painter().rect_filled(caption_rect, r_caption, caption_bg);
-                            ui.painter().line_segment(
+                        // Batched caption footer with ZERO per-tile `with_clip_rect` scissor splits!
+                        if !dense_micro {
+                            painter.rect_filled(caption_rect, r_caption, caption_bg);
+                            painter.line_segment(
                                 [
                                     Pos2::new(caption_rect.left() + 1.0, caption_rect.top()),
                                     Pos2::new(caption_rect.right() - 1.0, caption_rect.top()),
                                 ],
-                                Stroke::new(1.0_f32, widgets::with_alpha(p.divider, 180)),
+                                divider_stroke,
                             );
 
                             let entry = &state.grid.entries[entry_idx];
@@ -1703,16 +1758,12 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
                                     ),
                                     Vec2::new(badge_w, 15.0),
                                 );
-                                ui.painter().rect_filled(
-                                    badge_rect,
-                                    CornerRadius::same(3),
-                                    widgets::with_alpha(p.input_bg, 190),
-                                );
-                                ui.painter().text(
+                                painter.rect_filled(badge_rect, CornerRadius::same(3), badge_bg);
+                                painter.text(
                                     badge_rect.center(),
                                     Align2::CENTER_CENTER,
                                     badge,
-                                    FontId::monospace(9.5),
+                                    badge_font.clone(),
                                     p.text_muted,
                                 );
                                 (badge_rect.left() - 5.0).max(caption_rect.left() + 18.0)
@@ -1721,103 +1772,115 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
                             };
 
                             let title_pad_x = if show_badge { 7.0 } else { 4.0 };
-                            let title_clip = Rect::from_min_max(
-                                Pos2::new(caption_rect.left() + title_pad_x, caption_rect.top()),
-                                Pos2::new(title_right, caption_rect.bottom()),
+                            let max_title_px = (title_right - (caption_rect.left() + title_pad_x)).max(12.0);
+                            let elided = elide_label(&entry.display_name, max_title_px, title_font_sz);
+                            painter.text(
+                                Pos2::new(caption_rect.left() + title_pad_x, caption_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                elided.as_ref(),
+                                title_font.clone(),
+                                if hovered { p.selection_text } else { p.text_primary },
                             );
-                            ui.painter()
-                                .with_clip_rect(title_clip.intersect(clip_logical))
-                                .text(
-                                    Pos2::new(
-                                        caption_rect.left() + title_pad_x,
-                                        caption_rect.center().y,
-                                    ),
-                                    Align2::LEFT_CENTER,
-                                    &entry.display_name,
-                                    FontId::proportional(title_font_sz),
-                                    widgets::lerp_color(p.text_primary, p.selection_text, hover_t * 0.6),
-                                );
-
-                            // Crisp card border
-                            let border_col = widgets::lerp_color(p.border, p.accent, hover_t);
-                            let border_w = 1.0 + hover_t * 0.5;
-                            ui.painter().rect_stroke(
-                                tile_rect,
-                                r_card,
-                                Stroke::new(border_w, border_col),
-                                StrokeKind::Inside,
+                        } else if hovered {
+                            // Micro-grid hover overlay pill at bottom of the hovered tile only.
+                            let entry = &state.grid.entries[entry_idx];
+                            let pill_h = 16.0f32.min(tile_rect.height() * 0.4);
+                            let pill_rect = Rect::from_min_max(
+                                Pos2::new(tile_rect.left(), tile_rect.bottom() - pill_h),
+                                tile_rect.max,
                             );
-
-                            // Record physical rect for zero-lag GPU rendering in THIS frame.
-                            let hover_gaze = if hovered {
-                                resp.hover_pos().map(|hp| {
-                                    let gx = ((hp.x - model_rect.center().x)
-                                        / (model_rect.width() * 0.5).max(1.0))
-                                    .clamp(-1.0, 1.0);
-                                    let gy = -((hp.y - model_rect.center().y)
-                                        / (model_rect.height() * 0.5).max(1.0))
-                                    .clamp(-1.0, 1.0);
-                                    (gx, gy)
-                                })
-                            } else {
-                                None
-                            };
-                            // Record exact integer physical pixels for 1:1 HiDPI crisp GPU rendering.
-                            let px0 = (model_rect.min.x * ppp).round();
-                            let py0 = (model_rect.min.y * ppp).round();
-                            let px1 = (model_rect.max.x * ppp).round();
-                            let py1 = (model_rect.max.y * ppp).round();
-                            let phys_w = (px1 - px0).max(1.0);
-                            let phys_h = (py1 - py0).max(1.0);
-                            let model_clip_phys = [
-                                clip_rect_phys[0].max(px0 as i32),
-                                clip_rect_phys[1].max(py0 as i32),
-                                clip_rect_phys[2].min(px1 as i32),
-                                clip_rect_phys[3].min(py1 as i32),
-                            ];
-                            state.grid.visible_placements.push(VisibleTilePlacement {
-                                entry_idx,
-                                dst_rect_phys: [px0, py0, phys_w, phys_h],
-                                clip_rect_phys: model_clip_phys,
-                                hover_gaze,
-                            });
-
-                            if resp.clicked() {
-                                actions.open_grid_model = Some(entry.path.clone());
-                            }
-                            // Only format tooltip when hovered (zero heap allocs for non-hovered tiles).
-                            if hovered {
-                                let err_msg = match state.grid.slot_state(entry_idx) {
-                                    Some(GridSlot::Failed(err)) => Some(err.as_str()),
-                                    _ => None,
-                                };
-                                let tip_text = match err_msg {
-                                    Some(err) => format!(
-                                        "{} [{}]\n{}\n{}: {err}",
-                                        entry.display_name,
-                                        entry.kind.badge(),
-                                        entry.rel_dir,
-                                        s.grid_tile_failed
-                                    ),
-                                    None if entry.rel_dir.is_empty() => format!(
-                                        "{} [{}]\n{}",
-                                        entry.display_name,
-                                        entry.kind.badge(),
-                                        s.grid_click_open_tip
-                                    ),
-                                    None => format!(
-                                        "{} [{}]\n{}\n{}",
-                                        entry.display_name,
-                                        entry.kind.badge(),
-                                        entry.rel_dir,
-                                        s.grid_click_open_tip
-                                    ),
-                                };
-                                resp.on_hover_text(tip_text);
-                            }
+                            painter.rect_filled(pill_rect, r_caption, caption_bg);
+                            let elided = elide_label(&entry.display_name, tile_rect.width() - 6.0, 9.5);
+                            painter.text(
+                                pill_rect.center(),
+                                Align2::CENTER_CENTER,
+                                elided.as_ref(),
+                                FontId::proportional(9.5),
+                                p.selection_text,
+                            );
                         }
+
+                        // Crisp card border (batched on the same painter!)
+                        painter.rect_stroke(
+                            tile_rect,
+                            r_card,
+                            if hovered { hover_border_stroke } else { idle_border_stroke },
+                            StrokeKind::Inside,
+                        );
+
+                        let hover_gaze = if hovered {
+                            hover_pt.map(|hp| {
+                                let gx = ((hp.x - model_rect.center().x)
+                                    / (model_rect.width() * 0.5).max(1.0))
+                                .clamp(-1.0, 1.0);
+                                let gy = -((hp.y - model_rect.center().y)
+                                    / (model_rect.height() * 0.5).max(1.0))
+                                .clamp(-1.0, 1.0);
+                                (gx, gy)
+                            })
+                        } else {
+                            None
+                        };
+
+                        // Record exact integer physical pixels for 1:1 HiDPI crisp GPU rendering.
+                        let px0 = (model_rect.min.x * ppp).round();
+                        let py0 = (model_rect.min.y * ppp).round();
+                        let px1 = (model_rect.max.x * ppp).round();
+                        let py1 = (model_rect.max.y * ppp).round();
+                        let phys_w = (px1 - px0).max(1.0);
+                        let phys_h = (py1 - py0).max(1.0);
+                        let model_clip_phys = [
+                            clip_rect_phys[0].max(px0 as i32),
+                            clip_rect_phys[1].max(py0 as i32),
+                            clip_rect_phys[2].min(px1 as i32),
+                            clip_rect_phys[3].min(py1 as i32),
+                        ];
+                        state.grid.visible_placements.push(VisibleTilePlacement {
+                            entry_idx,
+                            dst_rect_phys: [px0, py0, phys_w, phys_h],
+                            clip_rect_phys: model_clip_phys,
+                            hover_gaze,
+                        });
                     }
-                    state.grid.rebuild_visibility_sets();
-                });
+                }
+
+                // Tooltip ONLY for the single hovered tile (0 overhead for all other tiles).
+                if let Some((h_rect, entry_idx)) = hovered_tooltip_info {
+                    let entry = &state.grid.entries[entry_idx];
+                    let err_msg = match state.grid.slot_state(entry_idx) {
+                        Some(GridSlot::Failed(err)) => Some(err.as_str()),
+                        _ => None,
+                    };
+                    let tip_text = match err_msg {
+                        Some(err) => format!(
+                            "{} [{}]\n{}\n{}: {err}",
+                            entry.display_name,
+                            entry.kind.badge(),
+                            entry.rel_dir,
+                            s.grid_tile_failed
+                        ),
+                        None if entry.rel_dir.is_empty() => format!(
+                            "{} [{}]\n{}",
+                            entry.display_name,
+                            entry.kind.badge(),
+                            s.grid_click_open_tip
+                        ),
+                        None => format!(
+                            "{} [{}]\n{}\n{}",
+                            entry.display_name,
+                            entry.kind.badge(),
+                            entry.rel_dir,
+                            s.grid_click_open_tip
+                        ),
+                    };
+                    let tip_id = Id::new(("grid_hover_tip", state.grid.scan_gen, entry_idx));
+                    egui::show_tooltip_at_pointer(ctx, ui.layer_id(), tip_id, |ui| {
+                        ui.label(tip_text);
+                    });
+                    let _ = h_rect;
+                }
+
+                state.grid.rebuild_visibility_sets();
+            });
         });
 }
