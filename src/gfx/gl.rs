@@ -10,7 +10,7 @@ use glutin::context::{
     ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext,
     PossiblyCurrentGlContext, Version,
 };
-use glutin::display::GlDisplay;
+use glutin::display::{GetGlDisplay, GlDisplay};
 use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use p2l_runtime::ffi;
 use p2l_runtime::gpu::{GpuDevice, GpuRenderTarget};
