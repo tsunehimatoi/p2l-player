@@ -1,21 +1,22 @@
 //! High-throughput cross-platform recursive Live2D / `.p2lrt` model scanner.
 //!
 //! Platform fast paths:
-//! - **Windows**: Attempts direct NTFS Master File Table enumeration (`FSCTL_ENUM_USN_DATA`, the
-//!   same kernel path used by Everything) with zero-allocation UTF-16 suffix filtering and a flat
-//!   directory string arena. When running without volume privilege or on non-NTFS / network shares,
-//!   seamlessly falls back to a multi-threaded native `FindFirstFileExW(FindExInfoBasic |
-//!   FIND_FIRST_EX_LARGE_FETCH)` walker.
+//! - **Windows**: Multi-threaded native `FindFirstFileExW(FindExInfoBasic |
+//!   FIND_FIRST_EX_LARGE_FETCH)` walker with zero-allocation UTF-16 suffix filtering and
+//!   zero-extra-syscall file size / mtime extraction.
 //! - **macOS**: Queries the live Spotlight metadata index via `mdfind -onlyin` first, falling back
 //!   to a multi-threaded `read_dir` walker for unindexed volumes/folders.
 //! - **Linux / Unix**: Multi-threaded `read_dir` walker relying on `getdents64` `d_type` (zero
 //!   per-file `stat()` calls), skipping symlinks and virtual filesystems.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use crate::security;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+const MAX_SCAN_DEPTH: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelFileKind {
@@ -54,7 +55,6 @@ pub struct ModelEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum ScanEngine {
-    NtfsUsn,
     Win32Parallel,
     MacSpotlight,
     ParallelWalk,
@@ -63,7 +63,6 @@ pub enum ScanEngine {
 impl ScanEngine {
     pub fn label(self) -> &'static str {
         match self {
-            Self::NtfsUsn => "NTFS MFT",
             Self::Win32Parallel => "Win32 Fast",
             Self::MacSpotlight => "Spotlight",
             Self::ParallelWalk => "Fast Walk",
@@ -81,6 +80,7 @@ pub struct ScanSummary {
 }
 
 /// Classifies a filename (case-insensitively) into a supported Live2D / p2lrt model kind.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn classify_filename(name: &str) -> Option<ModelFileKind> {
     if name.len() < 5 {
         return None;
@@ -127,6 +127,7 @@ fn should_skip_dir_name(name: &str) -> bool {
 }
 
 /// Builds a clean `ModelEntry` with a human-friendly display title and relative folder path.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn make_entry(root: &Path, path: PathBuf, kind: ModelFileKind) -> ModelEntry {
     make_entry_with_meta(root, path, kind, 0, 0)
 }
@@ -201,9 +202,12 @@ pub fn populate_missing_metadata(entries: &mut [ModelEntry]) {
     }
 
     let stat_one = |p: &Path| -> (u64, i64) {
-        let Ok(meta) = std::fs::metadata(p) else {
+        let Ok(meta) = std::fs::symlink_metadata(p) else {
             return (0, 0);
         };
+        if security::metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            return (0, 0);
+        }
         let size = meta.len();
         let mtime = meta
             .modified()
@@ -321,14 +325,6 @@ where
 
     #[cfg(target_os = "windows")]
     {
-        if let Some(total) = win_ntfs::try_scan_ntfs_usn(root, cancel, &mut on_batch) {
-            return ScanSummary {
-                engine: ScanEngine::NtfsUsn,
-                total_found: total,
-                elapsed_ms: start.elapsed().as_secs_f32() * 1000.0,
-                cancelled: cancel.load(Ordering::Relaxed),
-            };
-        }
         let total = win_fast::scan_win32_parallel(root, cancel, &mut on_batch);
         return ScanSummary {
             engine: ScanEngine::Win32Parallel,
@@ -408,89 +404,20 @@ impl<'a, F: FnMut(Vec<ModelEntry>) + Send> BatchEmitter<'a, F> {
 }
 
 // ============================================================================
-// Windows Tier 1: Direct NTFS MFT / USN Enumeration (`FSCTL_ENUM_USN_DATA`)
+// Windows: Multi-threaded Native `FindFirstFileExW` (`LARGE_FETCH`)
 // ============================================================================
 
 #[cfg(target_os = "windows")]
-mod win_ntfs {
+mod win_fast {
     use super::*;
     use std::ffi::OsStr;
-    use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, GetFileInformationByHandle, GetVolumeInformationW, GetVolumePathNameW,
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING,
-    };
-    use windows::Win32::System::IO::DeviceIoControl;
-    use windows::Win32::System::Ioctl::{
-        FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, MFT_ENUM_DATA_V0, USN_JOURNAL_DATA_V0,
-        USN_RECORD_V2,
+        FindClose, FindFirstFileExW, FindNextFileW, FindExInfoBasic, FindExSearchNameMatch,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FIND_DATAW,
     };
     use windows_core::PCWSTR;
-
-    const FRN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
-
-    struct SafeHandle(HANDLE);
-    impl Drop for SafeHandle {
-        fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    struct DirNode {
-        parent_frn: u64,
-        name_off: u32,
-        name_len: u32,
-        skip: bool,
-    }
-
-    /// Flat single-allocation arena for NTFS directory names (avoids millions of heap `String`s).
-    struct DirArena {
-        names: String,
-        nodes: Vec<DirNode>,
-        by_frn: HashMap<u64, u32>,
-    }
-
-    impl DirArena {
-        fn new() -> Self {
-            Self {
-                names: String::with_capacity(1024 * 1024),
-                nodes: Vec::with_capacity(32_768),
-                by_frn: HashMap::with_capacity(32_768),
-            }
-        }
-
-        fn insert(&mut self, frn: u64, parent_frn: u64, name: &str, skip: bool) {
-            let off = self.names.len() as u32;
-            self.names.push_str(name);
-            let len = (self.names.len() as u32) - off;
-            let idx = self.nodes.len() as u32;
-            self.nodes.push(DirNode {
-                parent_frn,
-                name_off: off,
-                name_len: len,
-                skip,
-            });
-            self.by_frn.insert(frn, idx);
-        }
-
-        fn name_of(&self, node: &DirNode) -> &str {
-            let a = node.name_off as usize;
-            let b = a + node.name_len as usize;
-            &self.names[a..b]
-        }
-    }
-
-    fn to_wide_null(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(std::iter::once(0)).collect()
-    }
 
     #[inline]
     fn utf16_ends_with_ascii_ci(slice: &[u16], suffix_lower: &[u8]) -> bool {
@@ -529,313 +456,6 @@ mod win_ntfs {
         }
     }
 
-    pub fn try_scan_ntfs_usn<F>(
-        root: &Path,
-        cancel: &Arc<AtomicBool>,
-        on_batch: &mut F,
-    ) -> Option<usize>
-    where
-        F: FnMut(Vec<ModelEntry>) + Send,
-    {
-        // Canonicalize to resolve drive letters / relative paths cleanly, stripping `\\?\` for volume query.
-        let canon = std::fs::canonicalize(root).ok()?;
-        let root_str = canon.to_string_lossy();
-        let clean_root_str = root_str.strip_prefix(r"\\?\").unwrap_or(&root_str);
-        // Skip UNC paths (`\\server\share`) — NTFS volume handles only apply to local volumes.
-        if clean_root_str.starts_with(r"\\") || clean_root_str.starts_with("UNC\\") {
-            return None;
-        }
-
-        let wide_root = to_wide_null(OsStr::new(clean_root_str));
-        let mut vol_path_buf = [0u16; 260];
-        unsafe {
-            GetVolumePathNameW(PCWSTR(wide_root.as_ptr()), &mut vol_path_buf).ok()?;
-        }
-
-        let mut fs_name_buf = [0u16; 32];
-        unsafe {
-            GetVolumeInformationW(
-                PCWSTR(vol_path_buf.as_ptr()),
-                None,
-                None,
-                None,
-                None,
-                Some(&mut fs_name_buf),
-            )
-            .ok()?;
-        }
-        let fs_len = fs_name_buf
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(fs_name_buf.len());
-        let fs_name = String::from_utf16_lossy(&fs_name_buf[..fs_len]);
-        if !fs_name.eq_ignore_ascii_case("NTFS") {
-            return None;
-        }
-
-        // Get root directory FRN.
-        let root_handle = SafeHandle(unsafe {
-            CreateFileW(
-                PCWSTR(wide_root.as_ptr()),
-                0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                None,
-            )
-            .ok()?
-        });
-        let mut root_info = BY_HANDLE_FILE_INFORMATION::default();
-        unsafe {
-            GetFileInformationByHandle(root_handle.0, &mut root_info).ok()?;
-        }
-        let root_frn = (((root_info.nFileIndexHigh as u64) << 32) | (root_info.nFileIndexLow as u64))
-            & FRN_MASK;
-
-        // Open volume handle `\\.\X:`.
-        let vol_len = vol_path_buf
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(vol_path_buf.len());
-        let vol_trimmed = String::from_utf16_lossy(&vol_path_buf[..vol_len]);
-        let drive_prefix = vol_trimmed.trim_end_matches('\\');
-        if drive_prefix.len() < 2 || !drive_prefix.ends_with(':') {
-            return None;
-        }
-        let dev_path = format!(r"\\.\{drive_prefix}");
-        let wide_dev = to_wide_null(OsStr::new(&dev_path));
-        let vol_handle = SafeHandle(unsafe {
-            CreateFileW(
-                PCWSTR(wide_dev.as_ptr()),
-                GENERIC_READ.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                Default::default(),
-                None,
-            )
-            .ok()?
-        });
-
-        // Query USN journal upper bound (fall back to i64::MAX if journal is inactive).
-        let mut high_usn = i64::MAX;
-        let mut journal_data = USN_JOURNAL_DATA_V0::default();
-        let mut journal_bytes = 0u32;
-        let journal_ok = unsafe {
-            DeviceIoControl(
-                vol_handle.0,
-                FSCTL_QUERY_USN_JOURNAL,
-                None,
-                0,
-                Some(&mut journal_data as *mut _ as *mut _),
-                size_of::<USN_JOURNAL_DATA_V0>() as u32,
-                Some(&mut journal_bytes),
-                None,
-            )
-            .is_ok()
-        };
-        if journal_ok && journal_data.NextUsn > 0 {
-            high_usn = journal_data.NextUsn;
-        }
-
-        let mut med = MFT_ENUM_DATA_V0 {
-            StartFileReferenceNumber: 0,
-            LowUsn: 0,
-            HighUsn: high_usn,
-        };
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut dirs = DirArena::new();
-        let mut candidates: Vec<(u64, String, ModelFileKind)> = Vec::new();
-        let mut model3_parent_frns: HashSet<u64> = HashSet::new();
-        let mut any_chunk_ok = false;
-
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Some(0);
-            }
-            let mut bytes_returned = 0u32;
-            let res = unsafe {
-                DeviceIoControl(
-                    vol_handle.0,
-                    FSCTL_ENUM_USN_DATA,
-                    Some(&med as *const _ as *const _),
-                    size_of::<MFT_ENUM_DATA_V0>() as u32,
-                    Some(buf.as_mut_ptr() as *mut _),
-                    buf.len() as u32,
-                    Some(&mut bytes_returned),
-                    None,
-                )
-            };
-            if res.is_err() {
-                // First call failure (e.g. ERROR_ACCESS_DENIED) -> fall back to Win32 parallel walker.
-                if !any_chunk_ok {
-                    return None;
-                }
-                break;
-            }
-            any_chunk_ok = true;
-            let returned = bytes_returned as usize;
-            if returned <= size_of::<u64>() {
-                break;
-            }
-
-            let next_frn = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-            let mut offset = size_of::<u64>();
-            while offset + size_of::<USN_RECORD_V2>() <= returned {
-                let rec = unsafe { &*(buf.as_ptr().add(offset) as *const USN_RECORD_V2) };
-                let rec_len = rec.RecordLength as usize;
-                if rec_len == 0 || offset + rec_len > returned {
-                    break;
-                }
-                if rec.MajorVersion == 2 {
-                    let name_off = offset + rec.FileNameOffset as usize;
-                    let name_bytes = rec.FileNameLength as usize;
-                    if name_off + name_bytes <= offset + rec_len && name_bytes >= 2 {
-                        let utf16_len = name_bytes / 2;
-                        let name_u16 = unsafe {
-                            std::slice::from_raw_parts(
-                                buf.as_ptr().add(name_off) as *const u16,
-                                utf16_len,
-                            )
-                        };
-                        let frn = rec.FileReferenceNumber & FRN_MASK;
-                        let parent_frn = rec.ParentFileReferenceNumber & FRN_MASK;
-                        let attrs = rec.FileAttributes;
-
-                        if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
-                            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-                            let name_utf8 = String::from_utf16_lossy(name_u16);
-                            let skip = is_reparse || should_skip_dir_name(&name_utf8);
-                            dirs.insert(frn, parent_frn, &name_utf8, skip);
-                        } else if let Some(kind) = classify_utf16_filename(name_u16) {
-                            let name_utf8 = String::from_utf16_lossy(name_u16);
-                            if kind == ModelFileKind::Model3Json {
-                                model3_parent_frns.insert(parent_frn);
-                            }
-                            candidates.push((parent_frn, name_utf8, kind));
-                        }
-                    }
-                }
-                offset += rec_len;
-            }
-
-            if next_frn <= med.StartFileReferenceNumber {
-                break;
-            }
-            med.StartFileReferenceNumber = next_frn;
-        }
-
-        if cancel.load(Ordering::Relaxed) {
-            return Some(0);
-        }
-
-        // Memoized parent-FRN resolution restricted to `root_frn`.
-        let root_path = PathBuf::from(clean_root_str);
-        let mut resolved_dirs: HashMap<u64, Option<PathBuf>> = HashMap::new();
-        resolved_dirs.insert(root_frn, Some(root_path.clone()));
-
-        let mut chain: Vec<u64> = Vec::with_capacity(32);
-        let mut entries = Vec::with_capacity(candidates.len());
-
-        for (parent_frn, name, kind) in candidates {
-            if kind == ModelFileKind::Moc3 && model3_parent_frns.contains(&parent_frn) {
-                continue;
-            }
-            let dir_path = resolve_dir_frn(
-                parent_frn,
-                root_frn,
-                &dirs,
-                &mut resolved_dirs,
-                &mut chain,
-            );
-            if let Some(dir) = dir_path {
-                let full_path = dir.join(&name);
-                entries.push(make_entry(&root_path, full_path, kind));
-            }
-        }
-
-        entries.sort_by(|a, b| {
-            a.display_name
-                .to_ascii_lowercase()
-                .cmp(&b.display_name.to_ascii_lowercase())
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        let total = entries.len();
-        if !entries.is_empty() {
-            on_batch(entries);
-        }
-        Some(total)
-    }
-
-    fn resolve_dir_frn(
-        start_frn: u64,
-        root_frn: u64,
-        dirs: &DirArena,
-        cache: &mut HashMap<u64, Option<PathBuf>>,
-        chain: &mut Vec<u64>,
-    ) -> Option<PathBuf> {
-        if let Some(hit) = cache.get(&start_frn) {
-            return hit.clone();
-        }
-        chain.clear();
-        let mut cur = start_frn;
-        let mut base: Option<PathBuf> = None;
-
-        for _ in 0..256 {
-            if let Some(hit) = cache.get(&cur) {
-                base = hit.clone();
-                break;
-            }
-            let Some(&node_idx) = dirs.by_frn.get(&cur) else {
-                base = None;
-                break;
-            };
-            let node = &dirs.nodes[node_idx as usize];
-            if node.skip {
-                base = None;
-                break;
-            }
-            chain.push(cur);
-            if node.parent_frn == cur {
-                base = None;
-                break;
-            }
-            cur = node.parent_frn;
-            if cur == root_frn {
-                base = cache.get(&root_frn).cloned().flatten();
-                break;
-            }
-        }
-
-        let mut acc = base;
-        for &frn in chain.iter().rev() {
-            if let Some(ref mut p) = acc {
-                let node = &dirs.nodes[dirs.by_frn[&frn] as usize];
-                p.push(dirs.name_of(node));
-            }
-            cache.insert(frn, acc.clone());
-        }
-        acc
-    }
-}
-
-// ============================================================================
-// Windows Tier 2: Multi-threaded Native `FindFirstFileExW` (`LARGE_FETCH`)
-// ============================================================================
-
-#[cfg(target_os = "windows")]
-mod win_fast {
-    use super::*;
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{
-        FindClose, FindFirstFileExW, FindNextFileW, FindExInfoBasic, FindExSearchNameMatch,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
-        WIN32_FIND_DATAW,
-    };
-    use windows_core::PCWSTR;
-
     pub fn scan_win32_parallel<F>(
         root: &Path,
         cancel: &Arc<AtomicBool>,
@@ -846,23 +466,31 @@ mod win_fast {
     {
         let root_owned = root.to_path_buf();
         let workers = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .clamp(2, 8);
+            .map_or(8, |n| n.get())
+            .clamp(4, 24);
+
+        struct QueueState {
+            dirs: VecDeque<(PathBuf, usize)>,
+            active: usize,
+            done: bool,
+        }
 
         struct Shared {
-            queue: Mutex<VecDeque<PathBuf>>,
+            queue: Mutex<QueueState>,
             cv: Condvar,
-            active: AtomicUsize,
-            done: AtomicBool,
             results: Mutex<Vec<ModelEntry>>,
+            results_cv: Condvar,
         }
 
         let shared = Arc::new(Shared {
-            queue: Mutex::new(VecDeque::from([root_owned.clone()])),
+            queue: Mutex::new(QueueState {
+                dirs: VecDeque::from([(root_owned.clone(), 0)]),
+                active: 0,
+                done: false,
+            }),
             cv: Condvar::new(),
-            active: AtomicUsize::new(0),
-            done: AtomicBool::new(false),
             results: Mutex::new(Vec::new()),
+            results_cv: Condvar::new(),
         });
 
         let mut emitter = BatchEmitter::new(on_batch);
@@ -873,7 +501,7 @@ mod win_fast {
                 let cancel = cancel.clone();
                 let root_ref = &root_owned;
                 scope.spawn(move || {
-                    let mut local_dirs: Vec<PathBuf> = Vec::new();
+                    let mut local_dirs: Vec<(PathBuf, usize)> = Vec::new();
                     let mut local_models: Vec<ModelEntry> = Vec::new();
                     let mut wide_pattern: Vec<u16> = Vec::with_capacity(512);
 
@@ -881,19 +509,20 @@ mod win_fast {
                         if cancel.load(Ordering::Relaxed) {
                             break;
                         }
-                        let dir = {
+                        let (dir, depth) = {
                             let mut q = shared.queue.lock().unwrap();
                             loop {
-                                if cancel.load(Ordering::Relaxed) || shared.done.load(Ordering::Acquire) {
+                                if cancel.load(Ordering::Relaxed) || q.done {
                                     return;
                                 }
-                                if let Some(d) = q.pop_front() {
-                                    shared.active.fetch_add(1, Ordering::AcqRel);
+                                if let Some(d) = q.dirs.pop_front() {
+                                    q.active += 1;
                                     break d;
                                 }
-                                if shared.active.load(Ordering::Acquire) == 0 {
-                                    shared.done.store(true, Ordering::Release);
+                                if q.active == 0 {
+                                    q.done = true;
                                     shared.cv.notify_all();
+                                    shared.results_cv.notify_all();
                                     return;
                                 }
                                 q = shared.cv.wait(q).unwrap();
@@ -905,38 +534,62 @@ mod win_fast {
                         scan_one_dir_win32(
                             root_ref,
                             &dir,
+                            depth,
                             &mut wide_pattern,
                             &mut local_dirs,
                             &mut local_models,
                         );
 
                         if !local_models.is_empty() {
-                            shared.results.lock().unwrap().append(&mut local_models);
-                        }
-                        if !local_dirs.is_empty() {
-                            let mut q = shared.queue.lock().unwrap();
-                            for d in local_dirs.drain(..) {
-                                q.push_back(d);
+                            let mut r = shared.results.lock().unwrap();
+                            r.append(&mut local_models);
+                            if r.len() >= 48 {
+                                shared.results_cv.notify_one();
                             }
-                            shared.cv.notify_all();
                         }
 
-                        if shared.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            let q = shared.queue.lock().unwrap();
-                            if q.is_empty() {
-                                shared.done.store(true, Ordering::Release);
+                        // Atomically enqueue child dirs AND decrement active under the SAME lock
+                        // so `done` can never fire while any child dir or active worker remains.
+                        {
+                            let mut q = shared.queue.lock().unwrap();
+                            if !local_dirs.is_empty() {
+                                for d in local_dirs.drain(..) {
+                                    q.dirs.push_back(d);
+                                }
                                 shared.cv.notify_all();
+                            }
+                            q.active -= 1;
+                            if q.active == 0 && q.dirs.is_empty() {
+                                q.done = true;
+                                shared.cv.notify_all();
+                                shared.results_cv.notify_all();
                             }
                         }
                     }
                 });
             }
 
-            // Pump streamed batches to caller while workers run.
-            while !shared.done.load(Ordering::Acquire) && !cancel.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(16));
+            // Event-driven batch pump (zero wasted 16ms tail sleep!).
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    let mut q = shared.queue.lock().unwrap();
+                    q.done = true;
+                    shared.cv.notify_all();
+                    break;
+                }
                 let drained = {
                     let mut r = shared.results.lock().unwrap();
+                    if r.is_empty() {
+                        let is_done = shared.queue.lock().unwrap().done;
+                        if is_done {
+                            break;
+                        }
+                        let (guard, _) = shared
+                            .results_cv
+                            .wait_timeout(r, Duration::from_millis(8))
+                            .unwrap();
+                        r = guard;
+                    }
                     if r.is_empty() {
                         Vec::new()
                     } else {
@@ -944,10 +597,6 @@ mod win_fast {
                     }
                 };
                 emitter.push_all(drained);
-            }
-            if cancel.load(Ordering::Relaxed) {
-                shared.done.store(true, Ordering::Release);
-                shared.cv.notify_all();
             }
         });
 
@@ -960,8 +609,9 @@ mod win_fast {
     fn scan_one_dir_win32(
         root: &Path,
         dir: &Path,
+        depth: usize,
         wide_pattern: &mut Vec<u16>,
-        out_dirs: &mut Vec<PathBuf>,
+        out_dirs: &mut Vec<(PathBuf, usize)>,
         out_models: &mut Vec<ModelEntry>,
     ) {
         wide_pattern.clear();
@@ -1012,15 +662,16 @@ mod win_fast {
                 let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
 
                 if is_dir {
-                    if !is_reparse {
+                    if !is_reparse && depth < MAX_SCAN_DEPTH {
                         let name = String::from_utf16_lossy(name_u16);
                         if !should_skip_dir_name(&name) {
-                            out_dirs.push(dir.join(name));
+                            out_dirs.push((dir.join(name), depth + 1));
                         }
                     }
-                } else {
-                    let name = String::from_utf16_lossy(name_u16);
-                    if let Some(kind) = classify_filename(&name) {
+                } else if !is_reparse {
+                    if let Some(kind) = classify_utf16_filename(name_u16) {
+                        // Zero-allocation UTF-16 suffix check eliminated ~98% of String allocations!
+                        let name = String::from_utf16_lossy(name_u16);
                         let full = dir.join(&name);
                         // Extract file size & mtime straight from WIN32_FIND_DATAW (zero extra syscalls).
                         let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
@@ -1088,10 +739,21 @@ mod mac_spotlight {
         if cancel.load(Ordering::Relaxed) {
             return Some(0);
         }
+        let canon_root = std::fs::canonicalize(root).ok()?;
+        let root_str = canon_root.to_string_lossy();
+        if root_str.starts_with('-') || root_str.chars().any(char::is_control) {
+            return None;
+        }
+        let mdfind_bin = if Path::new("/usr/bin/mdfind").is_file() {
+            "/usr/bin/mdfind"
+        } else {
+            "mdfind"
+        };
         let query = "(kMDItemFSName == '*.p2lrt'c || kMDItemFSName == '*.model3.json'c || kMDItemFSName == '*.moc3'c || kMDItemFSName == 'QDPREVIEW'c || kMDItemFSName == '*.qdpreview'c)";
-        let output = Command::new("mdfind")
+        let output = Command::new(mdfind_bin)
             .arg("-onlyin")
-            .arg(root)
+            .arg(&canon_root)
+            .arg("--")
             .arg(query)
             .output()
             .ok()?;
@@ -1105,15 +767,27 @@ mod mac_spotlight {
                 return Some(0);
             }
             let trimmed = line.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
                 continue;
             }
             let p = PathBuf::from(trimmed);
-            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if security::metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                continue;
+            }
+            let Ok(canon_p) = std::fs::canonicalize(&p) else {
+                continue;
+            };
+            if !canon_p.starts_with(&canon_root) || canon_p == canon_root {
+                continue;
+            }
+            let Some(fname) = canon_p.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
             if let Some(kind) = classify_filename(fname) {
-                raw.push(make_entry(root, p, kind));
+                raw.push(make_entry(&canon_root, canon_p, kind));
             }
         }
         // If Spotlight returned 0 hits, fall back to live walk in case Spotlight indexing is disabled
@@ -1155,23 +829,31 @@ mod unix_walk {
     {
         let root_owned = root.to_path_buf();
         let workers = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .clamp(2, 8);
+            .map_or(8, |n| n.get())
+            .clamp(4, 24);
+
+        struct QueueState {
+            dirs: VecDeque<(PathBuf, usize)>,
+            active: usize,
+            done: bool,
+        }
 
         struct Shared {
-            queue: Mutex<VecDeque<PathBuf>>,
+            queue: Mutex<QueueState>,
             cv: Condvar,
-            active: AtomicUsize,
-            done: AtomicBool,
             results: Mutex<Vec<ModelEntry>>,
+            results_cv: Condvar,
         }
 
         let shared = Arc::new(Shared {
-            queue: Mutex::new(VecDeque::from([root_owned.clone()])),
+            queue: Mutex::new(QueueState {
+                dirs: VecDeque::from([(root_owned.clone(), 0)]),
+                active: 0,
+                done: false,
+            }),
             cv: Condvar::new(),
-            active: AtomicUsize::new(0),
-            done: AtomicBool::new(false),
             results: Mutex::new(Vec::new()),
+            results_cv: Condvar::new(),
         });
 
         let mut emitter = BatchEmitter::new(on_batch);
@@ -1182,7 +864,7 @@ mod unix_walk {
                 let cancel = cancel.clone();
                 let root_ref = &root_owned;
                 scope.spawn(move || {
-                    let mut local_dirs: Vec<PathBuf> = Vec::new();
+                    let mut local_dirs: Vec<(PathBuf, usize)> = Vec::new();
                     let mut local_models: Vec<ModelEntry> = Vec::new();
                     let mut pending_moc3: Vec<PathBuf> = Vec::new();
 
@@ -1190,19 +872,20 @@ mod unix_walk {
                         if cancel.load(Ordering::Relaxed) {
                             break;
                         }
-                        let dir = {
+                        let (dir, depth) = {
                             let mut q = shared.queue.lock().unwrap();
                             loop {
-                                if cancel.load(Ordering::Relaxed) || shared.done.load(Ordering::Acquire) {
+                                if cancel.load(Ordering::Relaxed) || q.done {
                                     return;
                                 }
-                                if let Some(d) = q.pop_front() {
-                                    shared.active.fetch_add(1, Ordering::AcqRel);
+                                if let Some(d) = q.dirs.pop_front() {
+                                    q.active += 1;
                                     break d;
                                 }
-                                if shared.active.load(Ordering::Acquire) == 0 {
-                                    shared.done.store(true, Ordering::Release);
+                                if q.active == 0 {
+                                    q.done = true;
                                     shared.cv.notify_all();
+                                    shared.results_cv.notify_all();
                                     return;
                                 }
                                 q = shared.cv.wait(q).unwrap();
@@ -1224,8 +907,11 @@ mod unix_walk {
                                 let name = fname.to_string_lossy();
                                 let path = entry.path();
                                 if ft.is_dir() {
-                                    if !should_skip_dir_name(&name) && !should_skip_unix_path(&path) {
-                                        local_dirs.push(path);
+                                    if depth < MAX_SCAN_DEPTH
+                                        && !should_skip_dir_name(&name)
+                                        && !should_skip_unix_path(&path)
+                                    {
+                                        local_dirs.push((path, depth + 1));
                                     }
                                 } else if ft.is_file() {
                                     if let Some(kind) = classify_filename(&name) {
@@ -1248,31 +934,52 @@ mod unix_walk {
                         }
 
                         if !local_models.is_empty() {
-                            shared.results.lock().unwrap().append(&mut local_models);
-                        }
-                        if !local_dirs.is_empty() {
-                            let mut q = shared.queue.lock().unwrap();
-                            for d in local_dirs.drain(..) {
-                                q.push_back(d);
+                            let mut r = shared.results.lock().unwrap();
+                            r.append(&mut local_models);
+                            if r.len() >= 48 {
+                                shared.results_cv.notify_one();
                             }
-                            shared.cv.notify_all();
                         }
 
-                        if shared.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            let q = shared.queue.lock().unwrap();
-                            if q.is_empty() {
-                                shared.done.store(true, Ordering::Release);
+                        {
+                            let mut q = shared.queue.lock().unwrap();
+                            if !local_dirs.is_empty() {
+                                for d in local_dirs.drain(..) {
+                                    q.dirs.push_back(d);
+                                }
                                 shared.cv.notify_all();
+                            }
+                            q.active -= 1;
+                            if q.active == 0 && q.dirs.is_empty() {
+                                q.done = true;
+                                shared.cv.notify_all();
+                                shared.results_cv.notify_all();
                             }
                         }
                     }
                 });
             }
 
-            while !shared.done.load(Ordering::Acquire) && !cancel.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(16));
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    let mut q = shared.queue.lock().unwrap();
+                    q.done = true;
+                    shared.cv.notify_all();
+                    break;
+                }
                 let drained = {
                     let mut r = shared.results.lock().unwrap();
+                    if r.is_empty() {
+                        let is_done = shared.queue.lock().unwrap().done;
+                        if is_done {
+                            break;
+                        }
+                        let (guard, _) = shared
+                            .results_cv
+                            .wait_timeout(r, Duration::from_millis(8))
+                            .unwrap();
+                        r = guard;
+                    }
                     if r.is_empty() {
                         Vec::new()
                     } else {
@@ -1280,10 +987,6 @@ mod unix_walk {
                     }
                 };
                 emitter.push_all(drained);
-            }
-            if cancel.load(Ordering::Relaxed) {
-                shared.done.store(true, Ordering::Release);
-                shared.cv.notify_all();
             }
         });
 

@@ -1,4 +1,7 @@
-use super::{compute_clipped_blit, egui_image_to_rgba_premul, RenderFrameParams, RigTextureSetId};
+use super::{
+    compute_clipped_blit, egui_image_to_rgba_premul, inspector_clear_color, GpuAdapterInfo,
+    InspectorFrameParams, RenderFrameParams, RigTextureSetId,
+};
 use crate::player::BackgroundMode;
 use crate::textures::DecodedPage;
 use objc2::rc::Retained;
@@ -16,6 +19,7 @@ use std::ptr::{self, NonNull};
 use winit::window::Window;
 
 const FRAME_COUNT: usize = 3;
+const INSPECTOR_FRAME_COUNT: usize = 3;
 const MAX_CACHED_TILE_TARGETS: usize = 220;
 const HARD_MAX_TILE_TARGETS: usize = 240;
 const MAX_TILE_GPU_DRAWS_PER_FRAME: usize = 3;
@@ -135,10 +139,82 @@ pub struct MetalCore {
 // thread before attaching a `CAMetalLayer` and rendering.
 unsafe impl Send for MetalCore {}
 
+fn list_metal_devices() -> Vec<Retained<ProtocolObject<dyn MTLDevice>>> {
+    extern "C" {
+        fn MTLCopyAllDevices() -> *mut objc2::runtime::AnyObject;
+    }
+    let mut devices = Vec::new();
+    unsafe {
+        let arr = MTLCopyAllDevices();
+        if !arr.is_null() {
+            let count: usize = objc2::msg_send![arr, count];
+            for i in 0..count {
+                let dev: Option<Retained<ProtocolObject<dyn MTLDevice>>> =
+                    objc2::msg_send![arr, objectAtIndex: i];
+                if let Some(d) = dev {
+                    devices.push(d);
+                }
+            }
+            let _: () = objc2::msg_send![arr, release];
+        }
+    }
+    if devices.is_empty() {
+        if let Some(d) = MTLCreateSystemDefaultDevice() {
+            devices.push(d);
+        }
+    }
+    // Prefer discrete / non-low-power GPUs and largest working set first.
+    devices.sort_by(|a, b| {
+        let a_lp: bool = unsafe { objc2::msg_send![&**a, isLowPower] };
+        let b_lp: bool = unsafe { objc2::msg_send![&**b, isLowPower] };
+        let a_vram: u64 = unsafe { objc2::msg_send![&**a, recommendedMaxWorkingSetSize] };
+        let b_vram: u64 = unsafe { objc2::msg_send![&**b, recommendedMaxWorkingSetSize] };
+        a_lp.cmp(&b_lp).then_with(|| b_vram.cmp(&a_vram))
+    });
+    devices
+}
+
+pub fn enumerate_metal_adapters() -> Vec<GpuAdapterInfo> {
+    list_metal_devices()
+        .into_iter()
+        .map(|dev| {
+            let luid: u64 = unsafe { objc2::msg_send![&*dev, registryID] };
+            let vram_bytes: u64 =
+                unsafe { objc2::msg_send![&*dev, recommendedMaxWorkingSetSize] };
+            let name = dev.name().to_string();
+            GpuAdapterInfo {
+                luid,
+                name,
+                vram_mb: vram_bytes / (1024 * 1024),
+                is_software: false,
+            }
+        })
+        .collect()
+}
+
 impl MetalCore {
+    #[allow(dead_code)]
     pub fn new() -> Result<Self, String> {
+        Self::new_with_gpu(None)
+    }
+
+    pub fn new_with_gpu(preferred_gpu_luid: Option<u64>) -> Result<Self, String> {
         let t_dev = std::time::Instant::now();
-        let device = MTLCreateSystemDefaultDevice().ok_or_else(|| "No Metal GPU device available".to_string())?;
+        let devices = list_metal_devices();
+        let device = if let Some(target_luid) = preferred_gpu_luid {
+            devices
+                .iter()
+                .find(|d| {
+                    let id: u64 = unsafe { objc2::msg_send![&***d, registryID] };
+                    id == target_luid
+                })
+                .cloned()
+                .or_else(|| devices.into_iter().next())
+        } else {
+            devices.into_iter().next()
+        }
+        .or_else(MTLCreateSystemDefaultDevice)
+        .ok_or_else(|| "No Metal GPU device available".to_string())?;
         let queue = device
             .newCommandQueue()
             .ok_or_else(|| "Failed to create Metal command queue".to_string())?;
@@ -217,6 +293,15 @@ impl MetalCore {
     }
 }
 
+struct MetalInspectorSurface {
+    layer: Retained<CAMetalLayer>,
+    egui_textures: HashMap<egui::TextureId, EguiTex>,
+    ui_rings: [UiRingBuf; INSPECTOR_FRAME_COUNT],
+    ui_ring_idx: usize,
+    width: u32,
+    height: u32,
+}
+
 pub struct MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -236,43 +321,63 @@ pub struct MetalRenderer {
     egui_textures: HashMap<egui::TextureId, EguiTex>,
     ui_rings: [UiRingBuf; FRAME_COUNT],
     ui_ring_idx: usize,
+    inspector: Option<MetalInspectorSurface>,
 
     width: u32,
     height: u32,
     adapter_label: String,
+    fast_exit: bool,
 }
 
 impl MetalRenderer {
     pub fn from_core(core: MetalCore, window: &Window, width: u32, height: u32) -> Result<Self, String> {
         let t_layer = std::time::Instant::now();
-        let layer = CAMetalLayer::new();
-        layer.setDevice(Some(&core.device));
-        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        layer.setOpaque(false);
-        layer.setFramebufferOnly(true);
-        // Unlock tear-free >240 FPS + triple buffering on macOS CAMetalLayer.
-        unsafe {
-            let _: () = objc2::msg_send![&*layer, setDisplaySyncEnabled: false];
-            let _: () = objc2::msg_send![&*layer, setMaximumDrawableCount: FRAME_COUNT];
-        }
         let w = width.max(1);
         let h = height.max(1);
-        layer.setDrawableSize(CGSize::new(w as f64, h as f64));
 
-        // Attach transparent CAMetalLayer to winit NSView & clear NSWindow background.
-        let wh = window.window_handle().map_err(|e| format!("window_handle failed: {e}"))?;
-        let RawWindowHandle::AppKit(appkit) = wh.as_raw() else {
-            return Err("Expected AppKit window handle".to_string());
-        };
-        unsafe {
-            let ns_view: &NSView = &*(appkit.ns_view.as_ptr() as *const NSView);
-            ns_view.setWantsLayer(true);
-            ns_view.setLayer(Some(&layer));
-            if let Some(ns_win) = ns_view.window() {
-                ns_win.setOpaque(false);
-                ns_win.setBackgroundColor(Some(&NSColor::clearColor()));
+        let attach_res: Result<Retained<CAMetalLayer>, String> = (|| {
+            let layer = CAMetalLayer::new();
+            layer.setDevice(Some(&core.device));
+            layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            layer.setOpaque(false);
+            layer.setFramebufferOnly(true);
+            // Unlock tear-free >240 FPS + triple buffering on macOS CAMetalLayer.
+            unsafe {
+                let _: () = objc2::msg_send![&*layer, setDisplaySyncEnabled: false];
+                let _: () = objc2::msg_send![&*layer, setMaximumDrawableCount: FRAME_COUNT];
             }
-        }
+            layer.setDrawableSize(CGSize::new(w as f64, h as f64));
+
+            // Attach transparent CAMetalLayer to winit NSView & clear NSWindow background.
+            let wh = window.window_handle().map_err(|e| format!("window_handle failed: {e}"))?;
+            let RawWindowHandle::AppKit(appkit) = wh.as_raw() else {
+                return Err("Expected AppKit window handle".to_string());
+            };
+            unsafe {
+                let ns_view: &NSView = &*(appkit.ns_view.as_ptr() as *const NSView);
+                ns_view.setWantsLayer(true);
+                ns_view.setLayer(Some(&layer));
+                if let Some(ns_win) = ns_view.window() {
+                    ns_win.setOpaque(false);
+                    ns_win.setBackgroundColor(Some(&NSColor::clearColor()));
+                }
+            }
+            Ok(layer)
+        })();
+        let layer = match attach_res {
+            Ok(l) => l,
+            Err(e) => {
+                unsafe {
+                    if !core.p2l_target.is_null() {
+                        ffi::p2l_gpu_target_destroy(core.p2l_gpu, core.p2l_target);
+                    }
+                    if !core.p2l_gpu.is_null() {
+                        ffi::p2l_gpu_destroy(core.p2l_gpu);
+                    }
+                }
+                return Err(e);
+            }
+        };
         crate::prof::span_ms("metal:layer_attach", t_layer);
 
         Ok(Self {
@@ -293,9 +398,11 @@ impl MetalRenderer {
             egui_textures: HashMap::new(),
             ui_rings: [UiRingBuf::new(), UiRingBuf::new(), UiRingBuf::new()],
             ui_ring_idx: 0,
+            inspector: None,
             width: w,
             height: h,
             adapter_label: core.adapter_label,
+            fast_exit: false,
         })
     }
 
@@ -424,85 +531,7 @@ impl MetalRenderer {
     }
 
     fn sync_egui_textures(&mut self, delta: &egui::TexturesDelta) {
-        for (id, img_delta) in &delta.set {
-            let (pw, ph, rgba) = egui_image_to_rgba_premul(&img_delta.image);
-            if pw == 0 || ph == 0 {
-                continue;
-            }
-            if let (Some([ox, oy]), Some(existing)) = (img_delta.pos, self.egui_textures.get_mut(id)) {
-                let ox = ox as u32;
-                let oy = oy as u32;
-                for row in 0..ph {
-                    let dst_y = oy + row;
-                    if dst_y >= existing.height {
-                        break;
-                    }
-                    let copy_w = pw.min(existing.width.saturating_sub(ox)) as usize;
-                    let src_off = (row * pw) as usize * 4;
-                    let dst_off = (dst_y * existing.width + ox) as usize * 4;
-                    existing.cpu_rgba[dst_off..dst_off + copy_w * 4]
-                        .copy_from_slice(&rgba[src_off..src_off + copy_w * 4]);
-                }
-                let region = MTLRegion {
-                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
-                    size: MTLSize {
-                        width: existing.width as usize,
-                        height: existing.height as usize,
-                        depth: 1,
-                    },
-                };
-                unsafe {
-                    existing.texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                        region,
-                        0,
-                        NonNull::new_unchecked(existing.cpu_rgba.as_ptr() as *mut c_void),
-                        (existing.width * 4) as usize,
-                    );
-                }
-                continue;
-            }
-
-            let desc = unsafe {
-                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                    MTLPixelFormat::RGBA8Unorm,
-                    pw as usize,
-                    ph as usize,
-                    false,
-                )
-            };
-            desc.setUsage(MTLTextureUsage::ShaderRead);
-            let Some(texture) = self.device.newTextureWithDescriptor(&desc) else {
-                continue;
-            };
-            let region = MTLRegion {
-                origin: MTLOrigin { x: 0, y: 0, z: 0 },
-                size: MTLSize {
-                    width: pw as usize,
-                    height: ph as usize,
-                    depth: 1,
-                },
-            };
-            unsafe {
-                texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                    region,
-                    0,
-                    NonNull::new_unchecked(rgba.as_ptr() as *mut c_void),
-                    (pw * 4) as usize,
-                );
-            }
-            self.egui_textures.insert(
-                *id,
-                EguiTex {
-                    texture,
-                    width: pw,
-                    height: ph,
-                    cpu_rgba: rgba,
-                },
-            );
-        }
-        for id in &delta.free {
-            self.egui_textures.remove(id);
-        }
+        sync_egui_textures_into(&self.device, &mut self.egui_textures, delta);
     }
 
     pub fn render(&mut self, params: RenderFrameParams<'_>) -> Result<bool, String> {
@@ -903,10 +932,248 @@ impl MetalRenderer {
         cmd_buf.commit();
         Ok(has_pending_tile_rerender)
     }
+
+    pub fn attach_inspector_window(
+        &mut self,
+        window: &Window,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        self.detach_inspector_window();
+        let w = width.max(1);
+        let h = height.max(1);
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&self.device));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setOpaque(true);
+        layer.setFramebufferOnly(true);
+        unsafe {
+            let _: () = objc2::msg_send![&*layer, setDisplaySyncEnabled: false];
+            let _: () = objc2::msg_send![&*layer, setMaximumDrawableCount: INSPECTOR_FRAME_COUNT];
+        }
+        layer.setDrawableSize(CGSize::new(w as f64, h as f64));
+
+        let wh = window
+            .window_handle()
+            .map_err(|e| format!("inspector window_handle failed: {e}"))?;
+        let RawWindowHandle::AppKit(appkit) = wh.as_raw() else {
+            return Err("Expected AppKit window handle for inspector".to_string());
+        };
+        unsafe {
+            let ns_view: &NSView = &*(appkit.ns_view.as_ptr() as *const NSView);
+            ns_view.setWantsLayer(true);
+            ns_view.setLayer(Some(&layer));
+        }
+
+        self.inspector = Some(MetalInspectorSurface {
+            layer,
+            egui_textures: HashMap::new(),
+            ui_rings: [UiRingBuf::new(), UiRingBuf::new(), UiRingBuf::new()],
+            ui_ring_idx: 0,
+            width: w,
+            height: h,
+        });
+        Ok(())
+    }
+
+    pub fn has_inspector_window(&self) -> bool {
+        self.inspector.is_some()
+    }
+
+    pub fn resize_inspector(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if let Some(insp) = self.inspector.as_mut() {
+            if insp.width == width && insp.height == height {
+                return;
+            }
+            insp.width = width;
+            insp.height = height;
+            insp.layer
+                .setDrawableSize(CGSize::new(width as f64, height as f64));
+        }
+    }
+
+    pub fn render_inspector(&mut self, params: InspectorFrameParams<'_>) -> Result<(), String> {
+        if params.width == 0 || params.height == 0 {
+            return Ok(());
+        }
+        let Some(insp) = self.inspector.as_mut() else {
+            return Ok(());
+        };
+        if insp.width != params.width || insp.height != params.height {
+            insp.width = params.width;
+            insp.height = params.height;
+            insp.layer
+                .setDrawableSize(CGSize::new(params.width as f64, params.height as f64));
+        }
+
+        sync_egui_textures_into(
+            &self.device,
+            &mut insp.egui_textures,
+            params.egui_textures_delta,
+        );
+
+        let Some(drawable) = insp.layer.nextDrawable() else {
+            return Ok(());
+        };
+        let Some(cmd_buf) = self.queue.commandBuffer() else {
+            return Ok(());
+        };
+
+        let c = inspector_clear_color(params.dark_theme);
+        let clear = MTLClearColor {
+            red: c[0] as f64,
+            green: c[1] as f64,
+            blue: c[2] as f64,
+            alpha: 1.0,
+        };
+        let pass = MTLRenderPassDescriptor::new();
+        let color0 = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        color0.setTexture(Some(&drawable.texture()));
+        color0.setLoadAction(MTLLoadAction::Clear);
+        color0.setStoreAction(MTLStoreAction::Store);
+        color0.setClearColor(clear);
+
+        let Some(enc) = cmd_buf.renderCommandEncoderWithDescriptor(&pass) else {
+            return Ok(());
+        };
+        enc.setViewport(MTLViewport {
+            originX: 0.0,
+            originY: 0.0,
+            width: insp.width as f64,
+            height: insp.height as f64,
+            znear: 0.0,
+            zfar: 1.0,
+        });
+
+        if !params.egui_primitives.is_empty() {
+            let mut total_verts = 0usize;
+            let mut total_indices = 0usize;
+            for prim in params.egui_primitives {
+                if let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive {
+                    total_verts += mesh.vertices.len();
+                    total_indices += mesh.indices.len();
+                }
+            }
+            let vb_bytes = total_verts * std::mem::size_of::<UiVertex>();
+            let ib_bytes = total_indices * std::mem::size_of::<u32>();
+            let ring_idx = insp.ui_ring_idx;
+            insp.ui_ring_idx = (insp.ui_ring_idx + 1) % INSPECTOR_FRAME_COUNT;
+
+            if total_verts > 0
+                && total_indices > 0
+                && insp.ui_rings[ring_idx].ensure(&self.device, vb_bytes, ib_bytes)
+            {
+                let vb = insp.ui_rings[ring_idx].vb.as_ref().unwrap().clone();
+                let ib = insp.ui_rings[ring_idx].ib.as_ref().unwrap().clone();
+                let v_base = vb.contents().as_ptr() as *mut UiVertex;
+                let i_base = ib.contents().as_ptr() as *mut u32;
+
+                let screen_w_pts = insp.width as f32 / params.pixels_per_point.max(0.5);
+                let screen_h_pts = insp.height as f32 / params.pixels_per_point.max(0.5);
+                let u = [screen_w_pts, screen_h_pts, 0.0f32, 0.0f32];
+                enc.setRenderPipelineState(&self.pso_ui);
+                unsafe {
+                    enc.setVertexBytes_length_atIndex(
+                        NonNull::new_unchecked(u.as_ptr() as *mut c_void),
+                        16,
+                        1,
+                    );
+                    enc.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
+                }
+
+                let mut v_cursor = 0usize;
+                let mut i_cursor = 0usize;
+                for prim in params.egui_primitives {
+                    let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive else {
+                        continue;
+                    };
+                    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+                        continue;
+                    }
+                    let Some(tex) = insp.egui_textures.get(&mesh.texture_id) else {
+                        continue;
+                    };
+                    let min_x = (prim.clip_rect.min.x * params.pixels_per_point)
+                        .floor()
+                        .clamp(0.0, insp.width as f32) as usize;
+                    let min_y = (prim.clip_rect.min.y * params.pixels_per_point)
+                        .floor()
+                        .clamp(0.0, insp.height as f32) as usize;
+                    let max_x = (prim.clip_rect.max.x * params.pixels_per_point)
+                        .ceil()
+                        .clamp(0.0, insp.width as f32) as usize;
+                    let max_y = (prim.clip_rect.max.y * params.pixels_per_point)
+                        .ceil()
+                        .clamp(0.0, insp.height as f32) as usize;
+                    if max_x <= min_x || max_y <= min_y {
+                        continue;
+                    }
+                    let v_off_bytes = v_cursor * std::mem::size_of::<UiVertex>();
+                    let i_off_bytes = i_cursor * std::mem::size_of::<u32>();
+                    unsafe {
+                        for (k, v) in mesh.vertices.iter().enumerate() {
+                            v_base.add(v_cursor + k).write(UiVertex {
+                                pos: [v.pos.x, v.pos.y],
+                                uv: [v.uv.x, v.uv.y],
+                                color: v.color.to_array(),
+                            });
+                        }
+                        ptr::copy_nonoverlapping(
+                            mesh.indices.as_ptr(),
+                            i_base.add(i_cursor),
+                            mesh.indices.len(),
+                        );
+                    }
+                    enc.setScissorRect(MTLScissorRect {
+                        x: min_x,
+                        y: min_y,
+                        width: max_x - min_x,
+                        height: max_y - min_y,
+                    });
+                    unsafe {
+                        enc.setVertexBuffer_offset_atIndex(Some(&vb), v_off_bytes, 0);
+                        enc.setFragmentTexture_atIndex(Some(&tex.texture), 0);
+                        enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset(
+                            MTLPrimitiveType::Triangle,
+                            mesh.indices.len(),
+                            MTLIndexType::UInt32,
+                            &ib,
+                            i_off_bytes,
+                        );
+                    }
+                    v_cursor += mesh.vertices.len();
+                    i_cursor += mesh.indices.len();
+                }
+            }
+        }
+
+        enc.endEncoding();
+        cmd_buf.presentDrawable(ProtocolObject::from_ref(&*drawable));
+        cmd_buf.commit();
+        Ok(())
+    }
+
+    pub fn detach_inspector_window(&mut self) {
+        self.inspector = None;
+    }
+
+    pub fn prepare_fast_exit(&mut self) {
+        self.fast_exit = true;
+    }
 }
 
 impl Drop for MetalRenderer {
     fn drop(&mut self) {
+        if self.fast_exit {
+            self.inspector = None;
+            self.p2l_target = ptr::null_mut();
+            self.p2l_gpu = ptr::null_mut();
+            return;
+        }
+        self.detach_inspector_window();
         self.release_grid_targets();
         for (_, tids) in self.texture_sets.drain() {
             for tid in tids {
@@ -923,6 +1190,92 @@ impl Drop for MetalRenderer {
             unsafe { ffi::p2l_gpu_destroy(self.p2l_gpu) };
             self.p2l_gpu = ptr::null_mut();
         }
+    }
+}
+
+fn sync_egui_textures_into(
+    device: &ProtocolObject<dyn MTLDevice>,
+    egui_textures: &mut HashMap<egui::TextureId, EguiTex>,
+    delta: &egui::TexturesDelta,
+) {
+    for (id, img_delta) in &delta.set {
+        let (pw, ph, rgba) = egui_image_to_rgba_premul(&img_delta.image);
+        if pw == 0 || ph == 0 {
+            continue;
+        }
+        if let (Some([ox, oy]), Some(existing)) = (img_delta.pos, egui_textures.get_mut(id)) {
+            let ox = ox as u32;
+            let oy = oy as u32;
+            for row in 0..ph {
+                let dst_y = oy + row;
+                if dst_y >= existing.height {
+                    break;
+                }
+                let copy_w = pw.min(existing.width.saturating_sub(ox)) as usize;
+                let src_off = (row * pw) as usize * 4;
+                let dst_off = (dst_y * existing.width + ox) as usize * 4;
+                existing.cpu_rgba[dst_off..dst_off + copy_w * 4]
+                    .copy_from_slice(&rgba[src_off..src_off + copy_w * 4]);
+            }
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize {
+                    width: existing.width as usize,
+                    height: existing.height as usize,
+                    depth: 1,
+                },
+            };
+            unsafe {
+                existing.texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                    region,
+                    0,
+                    NonNull::new_unchecked(existing.cpu_rgba.as_ptr() as *mut c_void),
+                    (existing.width * 4) as usize,
+                );
+            }
+            continue;
+        }
+
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::RGBA8Unorm,
+                pw as usize,
+                ph as usize,
+                false,
+            )
+        };
+        desc.setUsage(MTLTextureUsage::ShaderRead);
+        let Some(texture) = device.newTextureWithDescriptor(&desc) else {
+            continue;
+        };
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            size: MTLSize {
+                width: pw as usize,
+                height: ph as usize,
+                depth: 1,
+            },
+        };
+        unsafe {
+            texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region,
+                0,
+                NonNull::new_unchecked(rgba.as_ptr() as *mut c_void),
+                (pw * 4) as usize,
+            );
+        }
+        egui_textures.insert(
+            *id,
+            EguiTex {
+                texture,
+                width: pw,
+                height: ph,
+                cpu_rgba: rgba,
+            },
+        );
+    }
+    for id in &delta.free {
+        egui_textures.remove(id);
     }
 }
 

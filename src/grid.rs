@@ -139,6 +139,7 @@ pub struct GridLoaderPool {
     shared: Arc<(Mutex<LoaderQueue>, Condvar)>,
     desired: Arc<RwLock<HashSet<(u64, usize, u32)>>>,
     active_gen: Arc<AtomicU64>,
+    shutdown_flag: Arc<AtomicBool>,
     _workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -158,23 +159,31 @@ impl GridLoaderPool {
         ));
         let desired = Arc::new(RwLock::new(HashSet::new()));
         let active_gen = Arc::new(AtomicU64::new(0));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
 
+        // Reserve 2 CPU cores for the main render/compositor thread so UI/animation pacing stays
+        // butter-smooth while keeping workers at normal OS priority so hybrid CPUs (e.g. Intel
+        // Thread Director P+E cores) grant full P-core Turbo Boost during heavy 8K/16K PNG decodes.
         let worker_count = std::thread::available_parallelism()
-            .map_or(4, |n| n.get().clamp(4, 12));
+            .map_or(4, |n| n.get().saturating_sub(2).clamp(4, 22));
         let mut workers = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
             let shared = shared.clone();
             let desired = desired.clone();
             let active_gen = active_gen.clone();
+            let shutdown_flag = shutdown_flag.clone();
             let cb = on_loaded.clone();
             let handle = std::thread::spawn(move || {
                 let _ = player::init_cubism_core_auto();
                 loop {
+                    if shutdown_flag.load(Ordering::Acquire) {
+                        return;
+                    }
                     let (job, parallel_pages) = {
                         let (lock, cv) = &*shared;
-                        let mut q = lock.lock().unwrap();
+                        let Ok(mut q) = lock.lock() else { return };
                         loop {
-                            if q.shutdown {
+                            if q.shutdown || shutdown_flag.load(Ordering::Acquire) {
                                 return;
                             }
                             if let Some((gen, idx, max_dim, path)) = q.pending.pop_front() {
@@ -189,17 +198,25 @@ impl GridLoaderPool {
                                     continue;
                                 }
                                 q.in_flight.insert((gen, idx, max_dim));
-                                let par_pages = q.pending.len() < 2;
+                                // Fan out multi-page 8K/16K models across idle cores whenever
+                                // pending work is smaller than the worker pool, eliminating
+                                // single-model multi-page decode tail latency.
+                                let par_pages = q.pending.len() < worker_count;
                                 break ((gen, idx, max_dim, path), par_pages);
                             }
-                            q = cv.wait(q).unwrap();
+                            let Ok(next_q) = cv.wait(q) else { return };
+                            q = next_q;
                         }
                     };
 
                     let (gen, idx, max_dim, path) = job;
                     let desired_check = desired.clone();
                     let gen_check = active_gen.clone();
+                    let shutdown_check = shutdown_flag.clone();
                     let still_needed = move || -> bool {
+                        if shutdown_check.load(Ordering::Acquire) {
+                            return false;
+                        }
                         if gen_check.load(Ordering::Acquire) != gen {
                             return false;
                         }
@@ -216,29 +233,38 @@ impl GridLoaderPool {
                         &still_needed,
                     );
 
+                    if shutdown_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+
                     {
                         let (lock, _) = &*shared;
-                        let mut q = lock.lock().unwrap();
-                        q.in_flight.remove(&(gen, idx, max_dim));
+                        if let Ok(mut q) = lock.lock() {
+                            q.in_flight.remove(&(gen, idx, max_dim));
+                        }
                     }
 
                     match load_res {
                         Ok(Some(rig)) => {
-                            cb(GridTileLoadMsg {
-                                scan_gen: gen,
-                                entry_idx: idx,
-                                tex_max_dim: max_dim,
-                                result: Ok(rig),
-                            });
+                            if !shutdown_flag.load(Ordering::Acquire) {
+                                cb(GridTileLoadMsg {
+                                    scan_gen: gen,
+                                    entry_idx: idx,
+                                    tex_max_dim: max_dim,
+                                    result: Ok(rig),
+                                });
+                            }
                         }
                         Ok(None) => {}
                         Err(err) => {
-                            cb(GridTileLoadMsg {
-                                scan_gen: gen,
-                                entry_idx: idx,
-                                tex_max_dim: max_dim,
-                                result: Err(err),
-                            });
+                            if !shutdown_flag.load(Ordering::Acquire) {
+                                cb(GridTileLoadMsg {
+                                    scan_gen: gen,
+                                    entry_idx: idx,
+                                    tex_max_dim: max_dim,
+                                    result: Err(err),
+                                });
+                            }
                         }
                     }
                 }
@@ -250,53 +276,72 @@ impl GridLoaderPool {
             shared,
             desired,
             active_gen,
+            shutdown_flag,
             _workers: workers,
         }
     }
 
     pub fn sync_requests(&self, scan_gen: u64, desired_items: &[(usize, u32, PathBuf)]) {
+        if self.shutdown_flag.load(Ordering::Acquire) {
+            return;
+        }
         self.active_gen.store(scan_gen, Ordering::Release);
-        {
-            let mut d = self.desired.write().unwrap();
+        if let Ok(mut d) = self.desired.write() {
             d.clear();
             for &(idx, max_dim, _) in desired_items {
                 d.insert((scan_gen, idx, max_dim));
             }
         }
         let (lock, cv) = &*self.shared;
-        let mut q = lock.lock().unwrap();
-        q.pending.clear();
-        for (idx, max_dim, path) in desired_items {
-            let key = (scan_gen, *idx, *max_dim);
-            if !q.in_flight.contains(&key) {
-                q.pending.push_back((scan_gen, *idx, *max_dim, path.clone()));
+        if let Ok(mut q) = lock.lock() {
+            if q.shutdown {
+                return;
             }
-        }
-        if !q.pending.is_empty() {
-            cv.notify_all();
+            q.pending.clear();
+            for (idx, max_dim, path) in desired_items {
+                let key = (scan_gen, *idx, *max_dim);
+                if !q.in_flight.contains(&key) {
+                    q.pending.push_back((scan_gen, *idx, *max_dim, path.clone()));
+                }
+            }
+            if !q.pending.is_empty() {
+                cv.notify_all();
+            }
         }
     }
 
     pub fn clear(&self) {
         self.active_gen.store(0, Ordering::Release);
-        self.desired.write().unwrap().clear();
+        if let Ok(mut d) = self.desired.write() {
+            d.clear();
+        }
         let (lock, _) = &*self.shared;
-        let mut q = lock.lock().unwrap();
-        q.pending.clear();
+        if let Ok(mut q) = lock.lock() {
+            q.pending.clear();
+        }
+    }
+
+    /// Immediately aborts queued and in-flight tile decodes, marks shutdown, wakes all sleeping
+    /// workers, and detaches worker handles cleanly without blocking the main thread.
+    pub fn shutdown_now(&mut self) {
+        self.shutdown_flag.store(true, Ordering::Release);
+        self.active_gen.store(0, Ordering::Release);
+        if let Ok(mut d) = self.desired.write() {
+            d.clear();
+        }
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut q) = lock.lock() {
+            q.shutdown = true;
+            q.pending.clear();
+        }
+        cv.notify_all();
+        self._workers.clear();
     }
 }
 
 impl Drop for GridLoaderPool {
     fn drop(&mut self) {
-        self.active_gen.store(0, Ordering::Release);
-        self.desired.write().unwrap().clear();
-        let (lock, cv) = &*self.shared;
-        {
-            let mut q = lock.lock().unwrap();
-            q.shutdown = true;
-            q.pending.clear();
-        }
-        cv.notify_all();
+        self.shutdown_now();
     }
 }
 
@@ -830,6 +875,39 @@ impl GridBrowser {
         std::mem::take(&mut self.pending_free_tex_sets)
     }
 
+    /// Evicts a single slot (ready or failed) and forces the background loader to resync so the
+    /// tile reloads cleanly on the next frame.
+    pub fn evict_slot(&mut self, entry_idx: usize) {
+        if let Some(slot) = self.slots.remove(&entry_idx) {
+            if let GridSlot::Ready {
+                tex_set,
+                vram_bytes,
+                ..
+            } = slot
+            {
+                self.ready_count = self.ready_count.saturating_sub(1);
+                self.resident_vram_bytes = self.resident_vram_bytes.saturating_sub(vram_bytes);
+                self.pending_free_tex_sets.push(tex_set);
+            }
+            if self.load_filter != GridLoadFilter::All {
+                self.filter_dirty = true;
+            }
+        }
+        self.last_sync_keys.clear();
+        self.last_sync_gen = 0;
+    }
+
+    /// Finds a currently-resident loaded rig in the grid matching `path`, returning `(&LoadedRig, vram_bytes)`.
+    pub fn find_ready_rig_by_path(&self, path: &std::path::Path) -> Option<(&LoadedRig, usize)> {
+        let idx = self.entries.iter().position(|e| e.path == path)?;
+        match self.slots.get(&idx) {
+            Some(GridSlot::Ready {
+                rig, vram_bytes, ..
+            }) => Some((rig, *vram_bytes)),
+            _ => None,
+        }
+    }
+
     /// Evicts all resident GPU rigs (e.g. when switching folders or freeing VRAM).
     pub fn evict_all_slots(&mut self) {
         for (_, slot) in self.slots.drain() {
@@ -839,6 +917,24 @@ impl GridBrowser {
         }
         self.ready_count = 0;
         self.resident_vram_bytes = 0;
+        self.last_sync_keys.clear();
+        self.last_sync_gen = 0;
+    }
+
+    /// Cancels any active folder scan and skips synchronously running hundreds of FFI
+    /// `p2l_rig_free` destructors on the UI thread right before process termination.
+    /// ONLY call during final application exit when the OS reclaims process memory atomically.
+    pub fn prepare_fast_exit(&mut self) {
+        self.scan_cancel.store(true, Ordering::Release);
+        let slots = std::mem::take(&mut self.slots);
+        std::mem::forget(slots);
+        self.ready_count = 0;
+        self.resident_vram_bytes = 0;
+        self.pending_free_tex_sets.clear();
+        self.visible_placements.clear();
+        self.visible_set.clear();
+        self.wanted_set.clear();
+        self.prefetch_indices.clear();
     }
 
     /// Steps a zero-stall budget of visible ready rigs per frame (prioritizing hovered & round-robin
@@ -943,7 +1039,7 @@ impl GridBrowser {
                             unsafe { ffi::p2l_look_at(rig.raw_mut(), gx, gy) };
                         }
                         let step_dt = if playing {
-                            elapsed.as_secs_f32().clamp(0.0, 0.1) * speed
+                            elapsed.as_secs_f32().clamp(0.0, 0.05) * speed
                         } else {
                             0.0
                         };
@@ -1007,7 +1103,7 @@ impl GridBrowser {
                         unsafe { ffi::p2l_look_at(rig.raw_mut(), 0.0, 0.0) };
                     }
                     let step_dt = if playing {
-                        elapsed.as_secs_f32().clamp(0.0, 0.1) * speed
+                        elapsed.as_secs_f32().clamp(0.0, 0.05) * speed
                     } else {
                         0.0
                     };
@@ -1193,23 +1289,16 @@ fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
-/// Computes `(cols, gap, tile_w, tile_h, total_rows)` for an explicit column count `4..=20`.
+/// Computes `(cols, gap, tile_w, tile_h, total_rows)` for an explicit column count `4..=20`
+/// using flush zero-gap edge-to-edge tiling.
 pub fn compute_grid_metrics(
     avail_w: f32,
     columns: usize,
     count: usize,
 ) -> (usize, f32, f32, f32, usize) {
     let cols = columns.clamp(MIN_GRID_COLS, MAX_GRID_COLS);
-    let gap = if cols <= 8 {
-        10.0
-    } else if cols <= 14 {
-        7.0
-    } else {
-        5.0
-    };
-    let tile_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
-        .floor()
-        .max(44.0);
+    let gap = 0.0;
+    let tile_w = (avail_w / cols as f32).floor().max(44.0);
     let tile_h = (tile_w * 1.18).round();
     let total_rows = if count == 0 {
         0
@@ -1256,14 +1345,14 @@ mod tests {
     fn grid_metrics_respect_explicit_4_to_20_columns() {
         let (cols, gap, tw, th, rows) = compute_grid_metrics(1200.0, 4, 25);
         assert_eq!(cols, 4);
-        assert_eq!(gap, 10.0);
-        assert!(tw > 280.0 && th > tw);
+        assert_eq!(gap, 0.0);
+        assert!(tw >= 300.0 && th > tw);
         assert_eq!(rows, 7);
 
         let (cols20, gap20, tw20, _, rows20) = compute_grid_metrics(1600.0, 20, 100);
         assert_eq!(cols20, 20);
-        assert_eq!(gap20, 5.0);
-        assert!(tw20 >= 70.0);
+        assert_eq!(gap20, 0.0);
+        assert!(tw20 >= 80.0);
         assert_eq!(rows20, 5);
 
         // Out-of-range inputs clamp cleanly to 4..=20.
@@ -1327,5 +1416,27 @@ mod tests {
         browser.filter_dirty = true;
         browser.refresh_filter(false);
         assert_eq!(browser.filtered, vec![2]);
+    }
+
+    #[test]
+    fn grid_loader_pool_shutdown_now_is_immediate_and_idempotent() {
+        let mut pool = GridLoaderPool::new(|_| {});
+        let start = Instant::now();
+        pool.shutdown_now();
+        pool.shutdown_now(); // idempotent
+        assert!(start.elapsed() < Duration::from_millis(200));
+        // Further requests after shutdown are safely ignored.
+        pool.sync_requests(1, &[(0, 512, PathBuf::from("nonexistent.moc3"))]);
+    }
+
+    #[test]
+    fn grid_browser_prepare_fast_exit_cancels_scan_and_clears_state() {
+        let mut browser = GridBrowser::default();
+        let (_gen, cancel) = browser.begin_scan(PathBuf::from("/root"));
+        assert!(!cancel.load(Ordering::Acquire));
+        browser.prepare_fast_exit();
+        assert!(cancel.load(Ordering::Acquire));
+        assert_eq!(browser.ready_count(), 0);
+        assert_eq!(browser.visible_count(), 0);
     }
 }

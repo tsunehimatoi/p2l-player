@@ -13,6 +13,7 @@ winit = { version = "0.30", features = ["rwh_06"] }
 raw-window-handle = "0.6"
 egui = { version = "0.31", default-features = false, features = ["default_fonts"] }
 egui-winit = { version = "0.31", default-features = false, features = ["clipboard"] }
+png = { version = "0.18", default-features = false }
 rfd = "0.15"
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -31,7 +32,6 @@ windows = { version = "0.58", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
-    "Win32_System_Ioctl",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -74,6 +74,21 @@ opt-level = 3
 [profile.dev.package.ruzstd]
 opt-level = 3
 
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.simd-adler32]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
@@ -92,4 +107,19 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.ruzstd]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.crc32fast]
 opt-level = 3

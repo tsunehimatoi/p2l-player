@@ -1,9 +1,9 @@
-//! Exact PSD2Live editor design tokens (`CompactTheme.kt`, `Shapes.kt`, `AtlasToolbar.kt`).
+//! Sharp, seamless, low-key DCC design tokens.
 //!
-//! - Dark & Light palettes match `ToolColors.Dark` and `ToolColors.Light` verbatim.
-//! - Corner radii: `CORNER_CONTROL = 4` (buttons/chips/inputs), `CORNER_PANEL = 6` (bars/panels).
-//! - Spacing: `GAP = 4`, `MARGIN = 6`.
-//! - No decorative dots or left vertical indicator bars.
+//! - Dark & Light palettes use muted neutral-slate highlights for restrained, eye-friendly contrast.
+//! - Sharp zero-radius corners everywhere (`CORNER_CONTROL = 0`, `CORNER_PANEL = 0`).
+//! - Tight seamless spacing (`GAP = 2`, `MARGIN = 0`).
+//! - No decorative dots or loud saturated borders.
 
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow, Stroke,
@@ -12,10 +12,13 @@ use egui::{
 use std::path::Path;
 use std::sync::Arc;
 
-pub const CORNER_CONTROL: u8 = 4;
-pub const CORNER_PANEL: u8 = 6;
-pub const SPACING_GAP: f32 = 4.0;
-pub const SPACING_MARGIN: f32 = 6.0;
+#[allow(dead_code)]
+pub const CORNER_CONTROL: u8 = 0;
+#[allow(dead_code)]
+pub const CORNER_PANEL: u8 = 0;
+pub const SPACING_GAP: f32 = 2.0;
+#[allow(dead_code)]
+pub const SPACING_MARGIN: f32 = 0.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ToolPalette {
@@ -41,43 +44,43 @@ pub struct ToolPalette {
 }
 
 pub const DARK_PALETTE: ToolPalette = ToolPalette {
-    panel_bg: Color32::from_rgb(0x2B, 0x2D, 0x30),
-    panel_elevated: Color32::from_rgb(0x32, 0x34, 0x38),
-    input_bg: Color32::from_rgb(0x1E, 0x1F, 0x22),
-    control_bg: Color32::from_rgb(0x39, 0x3B, 0x40),
-    control_hover: Color32::from_rgb(0x45, 0x48, 0x4F),
-    control_active: Color32::from_rgb(0x4E, 0x51, 0x58),
-    border: Color32::from_rgb(0x3E, 0x41, 0x47),
-    border_hover: Color32::from_rgb(0x5E, 0x62, 0x6B),
-    divider: Color32::from_rgb(0x36, 0x38, 0x3D),
-    accent: Color32::from_rgb(0x4B, 0x7E, 0xE8),
-    accent_hover: Color32::from_rgb(0x5C, 0x8F, 0xF0),
-    accent_text: Color32::WHITE,
-    selection: Color32::from_rgb(0x2E, 0x43, 0x6E),
-    selection_text: Color32::from_rgb(0xA8, 0xC7, 0xFA),
-    highlight: Color32::from_rgb(0x4E, 0xC9, 0xB0),
+    panel_bg: Color32::from_rgb(0x24, 0x26, 0x29),
+    panel_elevated: Color32::from_rgb(0x2A, 0x2C, 0x30),
+    input_bg: Color32::from_rgb(0x1A, 0x1B, 0x1E),
+    control_bg: Color32::from_rgb(0x31, 0x33, 0x38),
+    control_hover: Color32::from_rgb(0x3B, 0x3E, 0x44),
+    control_active: Color32::from_rgb(0x44, 0x48, 0x50),
+    border: Color32::from_rgb(0x36, 0x39, 0x3F),
+    border_hover: Color32::from_rgb(0x54, 0x58, 0x62),
+    divider: Color32::from_rgb(0x2F, 0x31, 0x36),
+    accent: Color32::from_rgb(0x6D, 0x7E, 0x96),
+    accent_hover: Color32::from_rgb(0x7E, 0x90, 0xA8),
+    accent_text: Color32::from_rgb(0xF2, 0xF4, 0xF7),
+    selection: Color32::from_rgb(0x34, 0x3A, 0x44),
+    selection_text: Color32::from_rgb(0xE4, 0xE8, 0xEE),
+    highlight: Color32::from_rgb(0x7F, 0xA8, 0x9B),
     text_primary: Color32::from_rgb(0xDF, 0xE1, 0xE5),
     text_muted: Color32::from_rgb(0x86, 0x8A, 0x91),
-    checker_dark: [0x30 as f32 / 255.0, 0x32 as f32 / 255.0, 0x36 as f32 / 255.0],
-    clear_window: [0x1E as f32 / 255.0, 0x1F as f32 / 255.0, 0x22 as f32 / 255.0, 1.0],
+    checker_dark: [0x2C as f32 / 255.0, 0x2E as f32 / 255.0, 0x32 as f32 / 255.0],
+    clear_window: [0x1A as f32 / 255.0, 0x1B as f32 / 255.0, 0x1E as f32 / 255.0, 1.0],
 };
 
 pub const LIGHT_PALETTE: ToolPalette = ToolPalette {
-    panel_bg: Color32::from_rgb(0xF7, 0xF8, 0xFA),
+    panel_bg: Color32::from_rgb(0xF6, 0xF7, 0xF9),
     panel_elevated: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     input_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    control_bg: Color32::from_rgb(0xE6, 0xE8, 0xEC),
-    control_hover: Color32::from_rgb(0xDD, 0xE0, 0xE5),
-    control_active: Color32::from_rgb(0xD0, 0xD4, 0xDA),
-    border: Color32::from_rgb(0xD3, 0xD6, 0xDB),
-    border_hover: Color32::from_rgb(0xB6, 0xBB, 0xC4),
-    divider: Color32::from_rgb(0xE2, 0xE4, 0xE8),
-    accent: Color32::from_rgb(0x35, 0x74, 0xF0),
-    accent_hover: Color32::from_rgb(0x4B, 0x86, 0xF5),
+    control_bg: Color32::from_rgb(0xE8, 0xEA, 0xEE),
+    control_hover: Color32::from_rgb(0xDF, 0xE2, 0xE7),
+    control_active: Color32::from_rgb(0xD3, 0xD7, 0xDE),
+    border: Color32::from_rgb(0xD6, 0xD9, 0xDF),
+    border_hover: Color32::from_rgb(0xB4, 0xB9, 0xC3),
+    divider: Color32::from_rgb(0xE4, 0xE6, 0xEB),
+    accent: Color32::from_rgb(0x57, 0x67, 0x7D),
+    accent_hover: Color32::from_rgb(0x66, 0x78, 0x90),
     accent_text: Color32::WHITE,
-    selection: Color32::from_rgb(0xD4, 0xE2, 0xFF),
-    selection_text: Color32::from_rgb(0x17, 0x4E, 0xA6),
-    highlight: Color32::from_rgb(0x1F, 0x7A, 0x66),
+    selection: Color32::from_rgb(0xE2, 0xE6, 0xEC),
+    selection_text: Color32::from_rgb(0x1F, 0x24, 0x2B),
+    highlight: Color32::from_rgb(0x3A, 0x76, 0x68),
     text_primary: Color32::from_rgb(0x1F, 0x23, 0x28),
     text_muted: Color32::from_rgb(0x6E, 0x73, 0x80),
     checker_dark: [0xDE as f32 / 255.0, 0xE1 as f32 / 255.0, 0xE6 as f32 / 255.0],
@@ -121,27 +124,28 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     let mut v = if dark { Visuals::dark() } else { Visuals::light() };
     v.panel_fill = p.panel_bg;
     v.window_fill = p.panel_bg;
-    v.window_corner_radius = CornerRadius::same(CORNER_PANEL);
+    v.window_corner_radius = CornerRadius::ZERO;
+    v.menu_corner_radius = CornerRadius::ZERO;
     v.window_stroke = Stroke::new(1.0_f32, p.border);
     v.window_shadow = Shadow {
-        offset: [0, 3],
-        blur: 10,
+        offset: [0, 2],
+        blur: 6,
         spread: 0,
-        color: Color32::from_black_alpha(if dark { 88 } else { 36 }),
+        color: Color32::from_black_alpha(if dark { 64 } else { 24 }),
     };
     v.popup_shadow = Shadow {
-        offset: [0, 3],
-        blur: 12,
+        offset: [0, 2],
+        blur: 8,
         spread: 0,
-        color: Color32::from_black_alpha(if dark { 100 } else { 42 }),
+        color: Color32::from_black_alpha(if dark { 76 } else { 28 }),
     };
     v.extreme_bg_color = p.input_bg;
     v.faint_bg_color = p.panel_elevated;
     v.selection.bg_fill = p.selection;
-    v.selection.stroke = Stroke::new(1.0_f32, p.accent);
+    v.selection.stroke = Stroke::new(1.0_f32, p.border_hover);
     v.override_text_color = Some(p.text_primary);
 
-    let r_ctrl = CornerRadius::same(CORNER_CONTROL);
+    let r_ctrl = CornerRadius::ZERO;
     v.widgets.noninteractive.bg_fill = Color32::TRANSPARENT;
     v.widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.divider);
@@ -162,13 +166,13 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
 
     v.widgets.active.bg_fill = p.control_active;
     v.widgets.active.weak_bg_fill = p.control_active;
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.border_hover);
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     v.widgets.active.corner_radius = r_ctrl;
 
     v.widgets.open.bg_fill = p.control_hover;
     v.widgets.open.weak_bg_fill = p.control_hover;
-    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.border_hover);
     v.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     v.widgets.open.corner_radius = r_ctrl;
 
@@ -176,30 +180,29 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     ctx.set_style(style);
 }
 
-/// `FloatingBar` chrome matching `AtlasToolbar.kt`: frosted surface that smoothly lifts
-/// (`alpha` 0.80 -> 0.92 and border contrast) over `100ms` when hovered.
+/// Sharp floating bar chrome with subtle tonal lift on hover (zero corner radius).
 pub fn floating_bar_frame_lifted(dark: bool, lift_t: f32) -> egui::Frame {
     let p = palette(dark);
     let t = lift_t.clamp(0.0, 1.0);
     let alpha = if dark {
-        (206.0 + 30.0 * t).round() as u8
+        (224.0 + 22.0 * t).round() as u8
     } else {
-        (224.0 + 24.0 * t).round() as u8
+        (234.0 + 18.0 * t).round() as u8
     };
-    let border = super::widgets::lerp_color(p.border, p.border_hover, t * 0.75);
-    let blur = (6.0 + 6.0 * t).round() as u8;
+    let border = super::widgets::lerp_color(p.border, p.border_hover, t * 0.55);
+    let blur = (4.0 + 3.0 * t).round() as u8;
     let shadow_a = if dark {
-        (64.0 + 36.0 * t).round() as u8
+        (44.0 + 22.0 * t).round() as u8
     } else {
-        (22.0 + 18.0 * t).round() as u8
+        (16.0 + 12.0 * t).round() as u8
     };
     egui::Frame::new()
         .fill(with_alpha(p.panel_bg, alpha))
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(CORNER_PANEL))
-        .inner_margin(Margin::symmetric(5, 4))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(5, 3))
         .shadow(Shadow {
-            offset: [0, (2.0 + 2.0 * t).round() as i8],
+            offset: [0, 1],
             blur,
             spread: 0,
             color: Color32::from_black_alpha(shadow_a),
@@ -210,30 +213,30 @@ pub fn floating_bar_frame(dark: bool) -> egui::Frame {
     floating_bar_frame_lifted(dark, 0.0)
 }
 
-/// Inspector / Card chrome matching `PanelChrome.kt`: `panelBackground`, 6px radius, 1px `border`.
+/// Sharp card / context menu chrome: zero corner radius, 1px hairline border, understated shadow.
 pub fn panel_card_frame(dark: bool) -> egui::Frame {
     let p = palette(dark);
     egui::Frame::new()
-        .fill(with_alpha(p.panel_bg, if dark { 240 } else { 246 }))
+        .fill(with_alpha(p.panel_bg, if dark { 244 } else { 248 }))
         .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(CORNER_PANEL))
-        .inner_margin(Margin::same(8))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::same(6))
         .shadow(Shadow {
-            offset: [0, 3],
-            blur: 12,
+            offset: [0, 2],
+            blur: 8,
             spread: 0,
-            color: Color32::from_black_alpha(if dark { 88 } else { 32 }),
+            color: Color32::from_black_alpha(if dark { 68 } else { 24 }),
         })
 }
 
-/// `InspectorSectionBox` surface: subtle elevated card inside a panel.
+/// Sharp elevated section box inside panels (zero corner radius, subtle 1px hairline).
 pub fn section_box_frame(dark: bool) -> egui::Frame {
     let p = palette(dark);
     egui::Frame::new()
         .fill(p.panel_elevated)
         .stroke(Stroke::new(1.0_f32, p.divider))
-        .corner_radius(CornerRadius::same(CORNER_CONTROL))
-        .inner_margin(Margin::symmetric(8, 6))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(7, 5))
 }
 
 /// Reads a single system CJK font on a background thread so cold start does zero disk I/O

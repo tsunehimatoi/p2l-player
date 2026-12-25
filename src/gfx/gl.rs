@@ -1,10 +1,14 @@
-use super::{compute_clipped_blit, RenderFrameParams, RequestedBackend, RigTextureSetId};
+use super::{
+    compute_clipped_blit, inspector_clear_color, GpuAdapterInfo, InspectorFrameParams,
+    RenderFrameParams, RequestedBackend, RigTextureSetId,
+};
 use crate::player::BackgroundMode;
 use crate::textures::DecodedPage;
 use glow::HasContext;
 use glutin::config::{ConfigTemplateBuilder, GlConfig};
 use glutin::context::{
-    ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext, Version,
+    ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext,
+    PossiblyCurrentGlContext, Version,
 };
 use glutin::display::GlDisplay;
 use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
@@ -92,11 +96,24 @@ unsafe extern "C" fn glutin_get_proc_address(
     display.get_proc_address(cstr)
 }
 
+pub fn enumerate_gl_adapters() -> Vec<GpuAdapterInfo> {
+    Vec::new()
+}
+
+struct GlInspectorSurface {
+    surface: Surface<WindowSurface>,
+    egui_painter: egui_glow::Painter,
+    width: u32,
+    height: u32,
+}
+
 pub struct GlRenderer {
     gl: Arc<glow::Context>,
+    config: glutin::config::Config,
     context: PossiblyCurrentContext,
     surface: Surface<WindowSurface>,
     egui_painter: egui_glow::Painter,
+    inspector: Option<GlInspectorSurface>,
 
     vao: glow::VertexArray,
     prog_blit: glow::Program,
@@ -123,6 +140,7 @@ pub struct GlRenderer {
     height: u32,
     adapter_label: String,
     first_present_done: bool,
+    fast_exit: bool,
 }
 
 impl GlRenderer {
@@ -337,9 +355,11 @@ impl GlRenderer {
 
         Ok(Self {
             gl,
+            config,
             context,
             surface,
             egui_painter,
+            inspector: None,
             vao,
             prog_blit,
             prog_checker,
@@ -363,6 +383,7 @@ impl GlRenderer {
             height: h,
             adapter_label: format!("{prefix} · {gpu_label}"),
             first_present_done: false,
+            fast_exit: false,
         })
     }
 
@@ -1029,10 +1050,143 @@ impl GlRenderer {
         self.first_present_done = true;
         Ok(has_pending_tile_rerender)
     }
+
+    pub fn attach_inspector_window(
+        &mut self,
+        window: &Window,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        self.detach_inspector_window();
+        let raw_window = window
+            .window_handle()
+            .map_err(|e| format!("inspector window_handle failed: {e}"))?
+            .as_raw();
+        let w = width.max(1);
+        let h = height.max(1);
+        let surf_attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(
+            raw_window,
+            NonZeroU32::new(w).unwrap(),
+            NonZeroU32::new(h).unwrap(),
+        );
+        let surface = unsafe {
+            self.config
+                .display()
+                .create_window_surface(&self.config, &surf_attrs)
+                .map_err(|e| format!("inspector create_window_surface failed: {e}"))?
+        };
+        let _ = self.context.make_current(&surface);
+        let _ = surface.set_swap_interval(&self.context, SwapInterval::DontWait);
+        let egui_painter_res = egui_glow::Painter::new(self.gl.clone(), "", None, false)
+            .map_err(|e| format!("inspector egui_glow::Painter::new failed: {e}"));
+        let _ = self.context.make_current(&self.surface);
+        let egui_painter = egui_painter_res?;
+
+        self.inspector = Some(GlInspectorSurface {
+            surface,
+            egui_painter,
+            width: w,
+            height: h,
+        });
+        Ok(())
+    }
+
+    pub fn has_inspector_window(&self) -> bool {
+        self.inspector.is_some()
+    }
+
+    pub fn resize_inspector(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let Some(insp) = self.inspector.as_mut() else {
+            return;
+        };
+        if insp.width == width && insp.height == height {
+            return;
+        }
+        insp.width = width;
+        insp.height = height;
+        if self.context.make_current(&insp.surface).is_ok() {
+            insp.surface.resize(
+                &self.context,
+                NonZeroU32::new(width).unwrap(),
+                NonZeroU32::new(height).unwrap(),
+            );
+            let _ = self.context.make_current(&self.surface);
+        }
+    }
+
+    pub fn render_inspector(&mut self, params: InspectorFrameParams<'_>) -> Result<(), String> {
+        if params.width == 0 || params.height == 0 {
+            return Ok(());
+        }
+        let Some(insp) = self.inspector.as_mut() else {
+            return Ok(());
+        };
+        self.context
+            .make_current(&insp.surface)
+            .map_err(|e| format!("inspector make_current failed: {e}"))?;
+
+        if insp.width != params.width || insp.height != params.height {
+            insp.width = params.width;
+            insp.height = params.height;
+            insp.surface.resize(
+                &self.context,
+                NonZeroU32::new(insp.width).unwrap(),
+                NonZeroU32::new(insp.height).unwrap(),
+            );
+        }
+
+        let clear = inspector_clear_color(params.dark_theme);
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl
+                .viewport(0, 0, insp.width as i32, insp.height as i32);
+            self.gl.disable(glow::SCISSOR_TEST);
+            self.gl.clear_color(clear[0], clear[1], clear[2], clear[3]);
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+
+        insp.egui_painter.paint_and_update_textures(
+            [insp.width, insp.height],
+            params.pixels_per_point,
+            params.egui_primitives,
+            params.egui_textures_delta,
+        );
+        let swap_res = insp
+            .surface
+            .swap_buffers(&self.context)
+            .map_err(|e| format!("inspector swap_buffers failed: {e}"));
+        let _ = self.context.make_current(&self.surface);
+        swap_res
+    }
+
+    pub fn detach_inspector_window(&mut self) {
+        if let Some(mut insp) = self.inspector.take() {
+            if !self.fast_exit {
+                let _ = self.context.make_current(&self.surface);
+                insp.egui_painter.destroy();
+            }
+        }
+    }
+
+    pub fn prepare_fast_exit(&mut self) {
+        self.fast_exit = true;
+    }
 }
 
 impl Drop for GlRenderer {
     fn drop(&mut self) {
+        if self.fast_exit {
+            self.inspector = None;
+            self.p2l_grid_target = ptr::null_mut();
+            self.p2l_target = ptr::null_mut();
+            self.p2l_gpu = ptr::null_mut();
+            return;
+        }
+        self.detach_inspector_window();
+        let _ = self.context.make_current(&self.surface);
         self.egui_painter.destroy();
         self.release_grid_targets();
         for (_, tids) in self.texture_sets.drain() {

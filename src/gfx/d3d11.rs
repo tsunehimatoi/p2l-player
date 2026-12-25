@@ -1,4 +1,7 @@
-use super::{compute_clipped_blit, egui_image_to_rgba_premul, RenderFrameParams, RigTextureSetId};
+use super::{
+    compute_clipped_blit, egui_image_to_rgba_premul, inspector_clear_color, InspectorFrameParams,
+    RenderFrameParams, RigTextureSetId,
+};
 use crate::player::BackgroundMode;
 use crate::textures::DecodedPage;
 use p2l_runtime::ffi;
@@ -14,9 +17,9 @@ use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 #[cfg(not(p2l_player_precompiled_shaders))]
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
-    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
+    D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::{
@@ -28,6 +31,7 @@ use windows_core::{Interface, PCSTR};
 use winit::window::Window;
 
 const FRAME_COUNT: u32 = 3;
+const INSPECTOR_FRAME_COUNT: u32 = 3;
 const MAX_CACHED_TILE_TARGETS: usize = 220;
 const HARD_MAX_TILE_TARGETS: usize = 240;
 const MAX_TILE_GPU_DRAWS_PER_FRAME: usize = 3;
@@ -106,12 +110,20 @@ pub struct D3d11Core {
 unsafe impl Send for D3d11Core {}
 
 impl D3d11Core {
+    #[allow(dead_code)]
     pub fn new(mode: D3d11HostMode) -> Result<Self, String> {
+        Self::new_with_gpu(mode, None)
+    }
+
+    pub fn new_with_gpu(
+        mode: D3d11HostMode,
+        preferred_gpu_luid: Option<u64>,
+    ) -> Result<Self, String> {
         let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
             .map_err(|e| format!("CreateDXGIFactory2 failed: {e}"))?;
 
         let t_dev = std::time::Instant::now();
-        let (device, context, host_adapter) = create_d3d11_device()?;
+        let (device, context, host_adapter) = create_d3d11_device(&factory, preferred_gpu_luid)?;
         crate::prof::span_ms("d3d11:create_device", t_dev);
 
         let dcomp_device: IDCompositionDevice = unsafe {
@@ -202,8 +214,17 @@ impl D3d11Core {
     }
 }
 
+struct D3d11InspectorSurface {
+    swap_chain: IDXGISwapChain1,
+    backbuffer_rtv: Option<ID3D11RenderTargetView>,
+    egui_textures: HashMap<egui::TextureId, EguiTex>,
+    width: u32,
+    height: u32,
+}
+
 pub struct D3d11Renderer {
     mode: D3d11HostMode,
+    factory: IDXGIFactory2,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain1,
@@ -241,10 +262,14 @@ pub struct D3d11Renderer {
     // egui texture atlas
     egui_textures: HashMap<egui::TextureId, EguiTex>,
 
+    // Optional lightweight secondary OS inspector window sharing device/context/UI shaders.
+    inspector: Option<D3d11InspectorSurface>,
+
     width: u32,
     height: u32,
     adapter_label: String,
     first_present_done: bool,
+    fast_exit: bool,
 }
 
 impl D3d11Renderer {
@@ -315,6 +340,7 @@ impl D3d11Renderer {
 
         Ok(Self {
             mode: core.mode,
+            factory: core.factory,
             device: core.device,
             context: core.context,
             swap_chain,
@@ -342,10 +368,12 @@ impl D3d11Renderer {
             cpu_rig_size: (0, 0),
             cpu_rig_pixels: Vec::new(),
             egui_textures: HashMap::new(),
+            inspector: None,
             width: w,
             height: h,
             adapter_label: core.adapter_label,
             first_present_done: false,
+            fast_exit: false,
         })
     }
 
@@ -545,83 +573,7 @@ impl D3d11Renderer {
     }
 
     fn upload_egui_textures(&mut self, delta: &egui::TexturesDelta) -> Result<(), String> {
-        for (id, img_delta) in &delta.set {
-            let (pw, ph, rgba) = egui_image_to_rgba_premul(&img_delta.image);
-            if pw == 0 || ph == 0 {
-                continue;
-            }
-
-            if let Some([ox, oy]) = img_delta.pos {
-                if let Some(existing) = self.egui_textures.get(id) {
-                    let ox = ox as u32;
-                    let oy = oy as u32;
-                    let copy_w = pw.min(existing.width.saturating_sub(ox));
-                    let copy_h = ph.min(existing.height.saturating_sub(oy));
-                    if copy_w > 0 && copy_h > 0 {
-                        let dst_box = D3D11_BOX {
-                            left: ox,
-                            top: oy,
-                            front: 0,
-                            right: ox + copy_w,
-                            bottom: oy + copy_h,
-                            back: 1,
-                        };
-                        unsafe {
-                            self.context.UpdateSubresource(
-                                &existing.texture,
-                                0,
-                                Some(&dst_box as *const _),
-                                rgba.as_ptr() as *const _,
-                                pw * 4,
-                                0,
-                            );
-                        }
-                    }
-                    continue;
-                }
-            }
-
-            let tex_desc = D3D11_TEXTURE2D_DESC {
-                Width: pw,
-                Height: ph,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let init = D3D11_SUBRESOURCE_DATA {
-                pSysMem: rgba.as_ptr() as *const _,
-                SysMemPitch: pw * 4,
-                SysMemSlicePitch: 0,
-            };
-            let mut texture: Option<ID3D11Texture2D> = None;
-            unsafe {
-                self.device
-                    .CreateTexture2D(&tex_desc, Some(&init), Some(&mut texture))
-                    .map_err(|e| format!("D3D11 CreateTexture2D(egui) failed: {e}"))?;
-            }
-            let texture = texture.unwrap();
-            let mut srv: Option<ID3D11ShaderResourceView> = None;
-            unsafe {
-                self.device
-                    .CreateShaderResourceView(&texture, None, Some(&mut srv))
-                    .map_err(|e| format!("D3D11 CreateShaderResourceView(egui) failed: {e}"))?;
-            }
-            self.egui_textures.insert(
-                *id,
-                EguiTex {
-                    texture,
-                    srv: srv.unwrap(),
-                    width: pw,
-                    height: ph,
-                },
-            );
-        }
-        Ok(())
+        upload_egui_textures_into(&self.device, &self.context, &mut self.egui_textures, delta)
     }
 
     fn ensure_cpu_rig_tex(&mut self, w: u32, h: u32) -> Result<(), String> {
@@ -1399,10 +1351,342 @@ impl D3d11Renderer {
 
         Ok(has_pending_tile_rerender)
     }
+
+    pub fn attach_inspector_window(
+        &mut self,
+        window: &Window,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        self.detach_inspector_window();
+        let hwnd = extract_hwnd(window)?;
+        let w = width.max(1);
+        let h = height.max(1);
+
+        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: INSPECTOR_FRAME_COUNT,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            Flags: 0,
+        };
+        let swap_chain: IDXGISwapChain1 = unsafe {
+            self.factory
+                .CreateSwapChainForHwnd(&self.device, hwnd, &sc_desc, None, None)
+        }
+        .or_else(|_| {
+            let mut fb = sc_desc;
+            fb.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+            unsafe {
+                self.factory
+                    .CreateSwapChainForHwnd(&self.device, hwnd, &fb, None, None)
+            }
+        })
+        .map_err(|e| format!("D3D11 Inspector CreateSwapChainForHwnd failed: {e}"))?;
+        let _ = unsafe { self.factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) };
+        let rtv = create_backbuffer_rtv(&self.device, &swap_chain)?;
+
+        self.inspector = Some(D3d11InspectorSurface {
+            swap_chain,
+            backbuffer_rtv: Some(rtv),
+            egui_textures: HashMap::new(),
+            width: w,
+            height: h,
+        });
+        Ok(())
+    }
+
+    pub fn has_inspector_window(&self) -> bool {
+        self.inspector.is_some()
+    }
+
+    pub fn resize_inspector(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let Some(insp) = self.inspector.as_mut() else {
+            return;
+        };
+        if width == insp.width && height == insp.height {
+            return;
+        }
+        unsafe {
+            self.context.OMSetRenderTargets(None, None);
+        }
+        insp.backbuffer_rtv = None;
+        unsafe {
+            self.context.Flush();
+        }
+        let ok = unsafe {
+            insp.swap_chain.ResizeBuffers(
+                INSPECTOR_FRAME_COUNT,
+                width,
+                height,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+        };
+        if ok.is_ok() {
+            if let Ok(rtv) = create_backbuffer_rtv(&self.device, &insp.swap_chain) {
+                insp.backbuffer_rtv = Some(rtv);
+                insp.width = width;
+                insp.height = height;
+            }
+        }
+    }
+
+    pub fn render_inspector(&mut self, params: InspectorFrameParams<'_>) -> Result<(), String> {
+        if params.width == 0 || params.height == 0 || self.inspector.is_none() {
+            return Ok(());
+        }
+        let needs_resize = self
+            .inspector
+            .as_ref()
+            .is_some_and(|i| i.width != params.width || i.height != params.height);
+        if needs_resize {
+            self.resize_inspector(params.width, params.height);
+        }
+
+        let (rtv, swap_chain, insp_w, insp_h) = {
+            let insp = self.inspector.as_mut().unwrap();
+            upload_egui_textures_into(
+                &self.device,
+                &self.context,
+                &mut insp.egui_textures,
+                params.egui_textures_delta,
+            )?;
+            let rtv = insp
+                .backbuffer_rtv
+                .clone()
+                .ok_or_else(|| "Missing D3D11 inspector backbuffer RTV".to_string())?;
+            (rtv, insp.swap_chain.clone(), insp.width, insp.height)
+        };
+
+        let clear = inspector_clear_color(params.dark_theme);
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: insp_w as f32,
+            Height: insp_h as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let full_sc = RECT {
+            left: 0,
+            top: 0,
+            right: insp_w as i32,
+            bottom: insp_h as i32,
+        };
+
+        unsafe {
+            self.context
+                .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            self.context.RSSetState(&self.pipes.raster);
+            self.context.OMSetDepthStencilState(None, 0);
+            self.context
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.context
+                .VSSetConstantBuffers(0, Some(&[Some(self.pipes.cb_params.clone())]));
+            self.context
+                .PSSetConstantBuffers(0, Some(&[Some(self.pipes.cb_params.clone())]));
+            self.context
+                .PSSetSamplers(0, Some(&[Some(self.pipes.sampler.clone())]));
+            self.context.ClearRenderTargetView(&rtv, &clear);
+            self.context.RSSetViewports(Some(&[vp]));
+            self.context.RSSetScissorRects(Some(&[full_sc]));
+        }
+
+        if !params.egui_primitives.is_empty() {
+            let mut total_verts = 0usize;
+            let mut total_indices = 0usize;
+            for prim in params.egui_primitives {
+                if let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive {
+                    total_verts += mesh.vertices.len();
+                    total_indices += mesh.indices.len();
+                }
+            }
+            if total_verts > 0 && total_indices > 0 {
+                let vb_bytes = total_verts * size_of::<UiVertex>();
+                let ib_bytes = total_indices * size_of::<u32>();
+                self.ensure_ui_buffers(vb_bytes, ib_bytes)?;
+
+                let vb = self.ui_vb.as_ref().unwrap().clone();
+                let ib = self.ui_ib.as_ref().unwrap().clone();
+
+                let mut mapped_vb = D3D11_MAPPED_SUBRESOURCE::default();
+                let mut mapped_ib = D3D11_MAPPED_SUBRESOURCE::default();
+                unsafe {
+                    self.context
+                        .Map(&vb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped_vb))
+                        .map_err(|e| format!("D3D11 Map(inspector ui vb) failed: {e}"))?;
+                    self.context
+                        .Map(&ib, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped_ib))
+                        .map_err(|e| format!("D3D11 Map(inspector ui ib) failed: {e}"))?;
+                }
+
+                struct DrawCmd {
+                    scissor: RECT,
+                    tex_id: egui::TextureId,
+                    index_count: u32,
+                    start_index: u32,
+                    base_vertex: i32,
+                }
+                let mut draws = Vec::with_capacity(params.egui_primitives.len());
+                let mut v_cursor = 0usize;
+                let mut i_cursor = 0usize;
+                let v_dst = mapped_vb.pData as *mut UiVertex;
+                let i_dst = mapped_ib.pData as *mut u32;
+
+                for prim in params.egui_primitives {
+                    let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive else {
+                        continue;
+                    };
+                    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+                        continue;
+                    }
+                    let min_x = (prim.clip_rect.min.x * params.pixels_per_point).floor() as i32;
+                    let min_y = (prim.clip_rect.min.y * params.pixels_per_point).floor() as i32;
+                    let max_x = (prim.clip_rect.max.x * params.pixels_per_point).ceil() as i32;
+                    let max_y = (prim.clip_rect.max.y * params.pixels_per_point).ceil() as i32;
+                    let sc = RECT {
+                        left: min_x.clamp(0, insp_w as i32),
+                        top: min_y.clamp(0, insp_h as i32),
+                        right: max_x.clamp(0, insp_w as i32),
+                        bottom: max_y.clamp(0, insp_h as i32),
+                    };
+                    if sc.right <= sc.left || sc.bottom <= sc.top {
+                        continue;
+                    }
+                    unsafe {
+                        for (k, v) in mesh.vertices.iter().enumerate() {
+                            v_dst.add(v_cursor + k).write(UiVertex {
+                                pos: [v.pos.x, v.pos.y],
+                                uv: [v.uv.x, v.uv.y],
+                                color: v.color.to_array(),
+                            });
+                        }
+                        ptr::copy_nonoverlapping(
+                            mesh.indices.as_ptr(),
+                            i_dst.add(i_cursor),
+                            mesh.indices.len(),
+                        );
+                    }
+                    draws.push(DrawCmd {
+                        scissor: sc,
+                        tex_id: mesh.texture_id,
+                        index_count: mesh.indices.len() as u32,
+                        start_index: i_cursor as u32,
+                        base_vertex: v_cursor as i32,
+                    });
+                    v_cursor += mesh.vertices.len();
+                    i_cursor += mesh.indices.len();
+                }
+
+                unsafe {
+                    self.context.Unmap(&vb, 0);
+                    self.context.Unmap(&ib, 0);
+                }
+
+                if !draws.is_empty() {
+                    let screen_w_pts = insp_w as f32 / params.pixels_per_point.max(0.5);
+                    let screen_h_pts = insp_h as f32 / params.pixels_per_point.max(0.5);
+                    self.update_params_cb([screen_w_pts, screen_h_pts, 0.0, 0.0])?;
+
+                    let stride = size_of::<UiVertex>() as u32;
+                    let offset = 0u32;
+                    let vbs = [Some(vb)];
+                    unsafe {
+                        self.context
+                            .OMSetBlendState(&self.pipes.blend_premul, None, u32::MAX);
+                        self.context.IASetInputLayout(&self.pipes.ui_layout);
+                        self.context.IASetVertexBuffers(
+                            0,
+                            1,
+                            Some(vbs.as_ptr()),
+                            Some(&stride),
+                            Some(&offset),
+                        );
+                        self.context
+                            .IASetIndexBuffer(Some(&ib), DXGI_FORMAT_R32_UINT, 0);
+                        self.context.VSSetShader(&self.pipes.vs_ui, None);
+                        self.context.PSSetShader(&self.pipes.ps_ui, None);
+                    }
+
+                    let insp = self.inspector.as_ref().unwrap();
+                    for cmd in draws {
+                        let Some(tex) = insp.egui_textures.get(&cmd.tex_id) else {
+                            continue;
+                        };
+                        unsafe {
+                            self.context.RSSetScissorRects(Some(&[cmd.scissor]));
+                            self.context
+                                .PSSetShaderResources(0, Some(&[Some(tex.srv.clone())]));
+                            self.context.DrawIndexed(
+                                cmd.index_count,
+                                cmd.start_index,
+                                cmd.base_vertex,
+                            );
+                        }
+                    }
+                    unsafe {
+                        self.context.PSSetShaderResources(0, Some(&[None]));
+                    }
+                }
+            }
+        }
+
+        unsafe {
+            self.context.OMSetRenderTargets(None, None);
+            let _ = swap_chain.Present(0, DXGI_PRESENT(0));
+        }
+
+        if let Some(insp) = self.inspector.as_mut() {
+            for id in &params.egui_textures_delta.free {
+                insp.egui_textures.remove(id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn detach_inspector_window(&mut self) {
+        if self.inspector.is_none() {
+            return;
+        }
+        unsafe {
+            self.context.PSSetShaderResources(0, Some(&[None]));
+            self.context.OMSetRenderTargets(None, None);
+        }
+        self.inspector = None;
+        if !self.fast_exit {
+            unsafe {
+                self.context.Flush();
+            }
+        }
+    }
+
+    pub fn prepare_fast_exit(&mut self) {
+        self.fast_exit = true;
+    }
 }
 
 impl Drop for D3d11Renderer {
     fn drop(&mut self) {
+        if self.fast_exit {
+            self.inspector = None;
+            self.cached_rig_srv = None;
+            self.cached_rig_tex_ptr = 0;
+            self.p2l_grid_target = ptr::null_mut();
+            self.p2l_target = ptr::null_mut();
+            self.p2l_gpu = ptr::null_mut();
+            return;
+        }
+        self.detach_inspector_window();
         unsafe {
             self.context.PSSetShaderResources(0, Some(&[None]));
             self.context.OMSetRenderTargets(None, None);
@@ -1429,6 +1713,91 @@ impl Drop for D3d11Renderer {
     }
 }
 
+fn upload_egui_textures_into(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    egui_textures: &mut HashMap<egui::TextureId, EguiTex>,
+    delta: &egui::TexturesDelta,
+) -> Result<(), String> {
+    for (id, img_delta) in &delta.set {
+        let (pw, ph, rgba) = egui_image_to_rgba_premul(&img_delta.image);
+        if pw == 0 || ph == 0 {
+            continue;
+        }
+
+        if let Some([ox, oy]) = img_delta.pos {
+            if let Some(existing) = egui_textures.get(id) {
+                let ox = ox as u32;
+                let oy = oy as u32;
+                let copy_w = pw.min(existing.width.saturating_sub(ox));
+                let copy_h = ph.min(existing.height.saturating_sub(oy));
+                if copy_w > 0 && copy_h > 0 {
+                    let dst_box = D3D11_BOX {
+                        left: ox,
+                        top: oy,
+                        front: 0,
+                        right: ox + copy_w,
+                        bottom: oy + copy_h,
+                        back: 1,
+                    };
+                    unsafe {
+                        context.UpdateSubresource(
+                            &existing.texture,
+                            0,
+                            Some(&dst_box as *const _),
+                            rgba.as_ptr() as *const _,
+                            pw * 4,
+                            0,
+                        );
+                    }
+                }
+                continue;
+            }
+        }
+
+        let tex_desc = D3D11_TEXTURE2D_DESC {
+            Width: pw,
+            Height: ph,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: rgba.as_ptr() as *const _,
+            SysMemPitch: pw * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut texture: Option<ID3D11Texture2D> = None;
+        unsafe {
+            device
+                .CreateTexture2D(&tex_desc, Some(&init), Some(&mut texture))
+                .map_err(|e| format!("D3D11 CreateTexture2D(egui) failed: {e}"))?;
+        }
+        let texture = texture.unwrap();
+        let mut srv: Option<ID3D11ShaderResourceView> = None;
+        unsafe {
+            device
+                .CreateShaderResourceView(&texture, None, Some(&mut srv))
+                .map_err(|e| format!("D3D11 CreateShaderResourceView(egui) failed: {e}"))?;
+        }
+        egui_textures.insert(
+            *id,
+            EguiTex {
+                texture,
+                srv: srv.unwrap(),
+                width: pw,
+                height: ph,
+            },
+        );
+    }
+    Ok(())
+}
+
 fn destroy_p2l_handles(gpu: *mut GpuDevice, target: *mut GpuRenderTarget) {
     if !target.is_null() {
         unsafe { ffi::p2l_gpu_target_destroy(gpu, target) };
@@ -1453,13 +1822,72 @@ fn extract_hwnd(window: &Window) -> Result<HWND, String> {
     }
 }
 
-fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, String), String> {
+fn create_d3d11_device(
+    factory: &IDXGIFactory2,
+    preferred_gpu_luid: Option<u64>,
+) -> Result<(ID3D11Device, ID3D11DeviceContext, String), String> {
     let levels = [
         D3D_FEATURE_LEVEL_11_1,
         D3D_FEATURE_LEVEL_11_0,
         D3D_FEATURE_LEVEL_10_1,
         D3D_FEATURE_LEVEL_10_0,
     ];
+
+    let mut candidates: Vec<(IDXGIAdapter1, u64, u64, bool)> = Vec::new();
+    let mut idx = 0u32;
+    loop {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(idx) }) else {
+            break;
+        };
+        idx += 1;
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        let luid = super::d3d12::luid_to_u64(desc.AdapterLuid);
+        let is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
+        let vram_mb = (desc.DedicatedVideoMemory as u64) / (1024 * 1024);
+        candidates.push((adapter, luid, vram_mb, is_software));
+    }
+    candidates.sort_by(|a, b| {
+        let a_pref = preferred_gpu_luid == Some(a.1);
+        let b_pref = preferred_gpu_luid == Some(b.1);
+        b_pref
+            .cmp(&a_pref)
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+
+    for (adapter1, luid, _, is_software) in candidates {
+        if is_software && preferred_gpu_luid != Some(luid) {
+            continue;
+        }
+        let Ok(adapter_base) = adapter1.cast::<IDXGIAdapter>() else {
+            continue;
+        };
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let hr = unsafe {
+            D3D11CreateDevice(
+                &adapter_base,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        };
+        if hr.is_ok() {
+            if let (Some(device), Some(context)) = (device, context) {
+                let adapter_name =
+                    query_adapter_name(&device).unwrap_or_else(|| "Direct3D 11".to_string());
+                return Ok((device, context, adapter_name));
+            }
+        }
+    }
+
     let mut device: Option<ID3D11Device> = None;
     let mut context: Option<ID3D11DeviceContext> = None;
 

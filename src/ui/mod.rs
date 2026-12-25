@@ -8,13 +8,19 @@ use crate::grid::{
     KIND_BIT_QDP, MAX_GRID_COLS, MIN_GRID_COLS,
 };
 use crate::i18n::{self, Language};
-use crate::player::{BackgroundMode, DrawerTab, PlayerState, ViewMode};
-use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use crate::player::{
+    format_bytes, format_unix_timestamp, BackgroundMode, DrawerTab, GpuAdapterOption,
+    ModelFileInfoSnapshot, PlayerState, ViewMode,
+};
+use egui::{
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Margin, Order, Pos2, Rect, RichText,
+    Sense, Stroke, StrokeKind, Vec2,
+};
 use icons::Icon;
 use std::path::PathBuf;
 
-const BOTTOM_DOCK_CLEARANCE: f32 = 54.0;
-const GRID_TOP_BAR_HEIGHT: f32 = 38.0;
+const BOTTOM_DOCK_CLEARANCE: f32 = 42.0;
+const GRID_TOP_BAR_HEIGHT: f32 = 34.0;
 
 /// Actions requested by the UI during a frame, handled by the application shell.
 #[derive(Default)]
@@ -23,12 +29,28 @@ pub struct UiActions {
     pub open_folder_dialog: bool,
     pub toggle_grid_view: bool,
     pub open_grid_model: Option<PathBuf>,
+    /// Open the target model in a new independent player window (default action from Grid & Info).
+    pub open_in_new_window: Option<PathBuf>,
     pub open_cubism_dialog: bool,
     pub select_background: Option<BackgroundMode>,
     pub toggle_transparent_desktop: bool,
     pub toggle_always_on_top: bool,
     pub theme_changed: bool,
     pub reset_camera: bool,
+    /// Open containing folder & select file in OS file manager (bridged by `app.rs` -> `security::reveal_in_file_manager`).
+    pub reveal_path: Option<PathBuf>,
+    /// Copy file path or model name to OS clipboard.
+    pub copy_text: Option<String>,
+    /// Open Independent Inspector Window focused on this model's Info tab.
+    pub inspect_model: Option<PathBuf>,
+    /// Reload a specific grid model tile by entry index.
+    pub reload_grid_entry: Option<usize>,
+    /// Reload the currently loaded single-view model.
+    pub reload_current_model: bool,
+    /// Outer `Some` when user selected a GPU adapter (`None` inner = Auto / High Performance).
+    pub select_gpu_luid: Option<Option<u64>>,
+    /// Set when user selected a render backend id (`"auto"`, `"d3d12"`, `"d3d11"`, `"metal"`, `"opengl"`, `"vulkan"`, `"software"`).
+    pub select_backend_id: Option<String>,
 }
 
 fn bg_icon(mode: BackgroundMode) -> Icon {
@@ -43,18 +65,18 @@ fn bg_icon(mode: BackgroundMode) -> Icon {
 pub fn build_ui(ctx: &egui::Context, state: &mut PlayerState) -> UiActions {
     let mut actions = UiActions::default();
 
-    // Smooth drawer open/close transition (`Motion::Expand` = 100ms in, `Motion::Instant` = 80ms out).
-    let drawer_dur = if state.drawer_open {
-        widgets::MOTION_QUICK
-    } else {
-        widgets::MOTION_INSTANT
-    };
-    let drawer_t = ctx.animate_bool_with_time(Id::new("drawer_slide_t"), state.drawer_open, drawer_dur);
+    // Draw foreground chrome (bottom dock & grid top bar) first so their exact rects are known
+    // on the same frame before grid hit-testing, while `Order::Foreground` keeps them painted
+    // cleanly above all grid tiles.
+    draw_unified_bottom_dock(ctx, state, &mut actions);
 
     if state.view_mode == ViewMode::Grid {
-        draw_grid_viewport(ctx, state, &mut actions);
+        state.single_context_menu_pos = None;
         draw_grid_top_bar(ctx, state, &mut actions);
+        draw_grid_viewport(ctx, state, &mut actions);
     } else {
+        state.grid_context_menu = None;
+        ctx.data_mut(|d| d.remove::<Rect>(Id::new("grid_top_bar_rect")));
         state.grid.visible_placements.clear();
         state.grid.prefetch_indices.clear();
 
@@ -74,12 +96,11 @@ pub fn build_ui(ctx: &egui::Context, state: &mut PlayerState) -> UiActions {
         }
     }
 
-    // Single unified bottom-centered dock with strictly static slot widths (zero jitter on any click).
-    draw_unified_bottom_dock(ctx, state, &mut actions);
-
-    // Right inspector drawer sits cleanly above the bottom dock so opening it never shifts the dock.
-    if drawer_t > 0.01 {
-        draw_right_drawer(ctx, state, &mut actions, drawer_t);
+    // Context menus float on `Order::Tooltip` above all HUD layers (dock & top bar).
+    if state.view_mode == ViewMode::Grid && state.grid_context_menu.is_some() {
+        draw_grid_context_menu(ctx, state, &mut actions);
+    } else if state.view_mode == ViewMode::Single && state.single_context_menu_pos.is_some() {
+        draw_single_context_menu(ctx, state, &mut actions);
     }
 
     if let Some(ref msg) = state.status_message {
@@ -87,6 +108,57 @@ pub fn build_ui(ctx: &egui::Context, state: &mut PlayerState) -> UiActions {
     } else if let Some((ref label, _)) = state.last_hit_label {
         draw_toast(ctx, state.dark_theme, label);
     }
+
+    actions
+}
+
+/// Full-window UI for the independent OS Inspector Window (driven by `app.rs` with its own `egui::Context`).
+pub fn build_inspector_ui(ctx: &egui::Context, state: &mut PlayerState) -> UiActions {
+    let mut actions = UiActions::default();
+    let s = i18n::tr(state.language);
+    let dark = state.dark_theme;
+    let p = theme::palette(dark);
+
+    let panel_frame = egui::Frame::new()
+        .fill(p.panel_bg)
+        .inner_margin(Margin::same(6));
+
+    egui::CentralPanel::default()
+        .frame(panel_frame)
+        .show(ctx, |ui| {
+            let inner_w = ui.available_width().max(220.0);
+
+            // Top gliding 4-segment tab bar: Info | Params | Motion | Options
+            let sel = match state.drawer_tab {
+                DrawerTab::Info => 0,
+                DrawerTab::Parameters => 1,
+                DrawerTab::Motion => 2,
+                DrawerTab::Settings => 3,
+            };
+            if let Some(next) = widgets::gliding_segmented_tabs(
+                ui,
+                dark,
+                Id::new("inspector_tabs"),
+                &[s.tab_info, s.tab_params, s.tab_motion, s.tab_options],
+                sel,
+            ) {
+                state.drawer_tab = match next {
+                    0 => DrawerTab::Info,
+                    1 => DrawerTab::Parameters,
+                    2 => DrawerTab::Motion,
+                    _ => DrawerTab::Settings,
+                };
+            }
+
+            ui.add_space(5.0);
+
+            match state.drawer_tab {
+                DrawerTab::Info => draw_info_tab(ui, state, &mut actions),
+                DrawerTab::Parameters => draw_params_tab(ui, state, inner_w),
+                DrawerTab::Motion => draw_motion_tab(ui, state),
+                DrawerTab::Settings => draw_options_tab(ui, state, &mut actions),
+            }
+        });
 
     actions
 }
@@ -150,7 +222,9 @@ fn draw_unified_bottom_dock(ctx: &egui::Context, state: &mut PlayerState, action
     let lift_t = ctx.animate_bool_with_time(lift_id.with("t"), was_hovered, widgets::MOTION_QUICK);
 
     let area_resp = egui::Area::new(Id::new("unified_bottom_dock"))
-        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -10.0))
+        .order(Order::Foreground)
+        .interactable(true)
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, 0.0))
         .show(ctx, |ui| {
             theme::floating_bar_frame_lifted(dark, lift_t).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -378,10 +452,14 @@ fn draw_unified_bottom_dock(ctx: &egui::Context, state: &mut PlayerState, action
             });
         });
 
+    let dock_rect = area_resp.response.rect;
     let hovered = ctx
         .pointer_hover_pos()
-        .is_some_and(|pos| area_resp.response.rect.contains(pos));
-    ctx.data_mut(|d| d.insert_temp(lift_id, hovered));
+        .is_some_and(|pos| dock_rect.contains(pos));
+    ctx.data_mut(|d| {
+        d.insert_temp(lift_id, hovered);
+        d.insert_temp(Id::new("unified_bottom_dock_rect"), dock_rect);
+    });
 }
 
 fn draw_empty_card(ctx: &egui::Context, state: &PlayerState, actions: &mut UiActions) {
@@ -453,70 +531,966 @@ fn draw_empty_card(ctx: &egui::Context, state: &PlayerState, actions: &mut UiAct
         });
 }
 
-fn draw_right_drawer(ctx: &egui::Context, state: &mut PlayerState, actions: &mut UiActions, drawer_t: f32) {
+/// Compactly formats texture dimensions, collapsing repeated identical resolutions
+/// (e.g. `[(2048, 2048), (2048, 2048)]` -> `"2× 2048×2048"`).
+fn format_texture_dimensions(dims: &[(u32, u32)]) -> String {
+    if dims.is_empty() {
+        return String::new();
+    }
+    let first = dims[0];
+    if dims.len() > 1 && dims.iter().all(|&d| d == first) {
+        return format!("{}× {}×{}", dims.len(), first.0, first.1);
+    }
+    let mut parts = Vec::with_capacity(dims.len().min(4));
+    for &(w, h) in dims.iter().take(4) {
+        parts.push(format!("{w}×{h}"));
+    }
+    if dims.len() > 4 {
+        parts.push(format!("+{}", dims.len() - 4));
+    }
+    parts.join(", ")
+}
+
+/// Builds a fallback snapshot from the currently loaded single-view rig when `inspected_file_info`
+/// has not yet been populated by `app.rs`.
+fn resolve_info_snapshot(state: &PlayerState) -> Option<ModelFileInfoSnapshot> {
+    if let Some(snap) = state.inspected_file_info.clone() {
+        return Some(snap);
+    }
+    let rig = state.rig.as_ref()?;
+    let file_path = state.current_model_path.clone().unwrap_or_default();
+    let folder_path = file_path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let file_name = file_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| rig.meta.display_name.clone());
+    Some(ModelFileInfoSnapshot {
+        file_name,
+        file_path,
+        folder_path,
+        format_label: rig.meta.model_kind_label.clone(),
+        file_size_bytes: 0,
+        modified_unix_secs: 0,
+        folder_file_count: 0,
+        folder_total_bytes: 0,
+        canvas_size: Some((rig.meta.canvas_width, rig.meta.canvas_height)),
+        texture_count: rig.meta.texture_count,
+        texture_dimensions: rig.meta.texture_dimensions.clone(),
+        mesh_count: rig.meta.mesh_count,
+        param_count: rig.meta.params.len(),
+        clip_count: rig.meta.clips.len(),
+        expression_count: rig.meta.expressions.len(),
+        hit_area_count: rig.meta.hit_areas.len(),
+        moc_version: rig.meta.moc_version,
+        gpu_vram_bytes: rig.meta.gpu_vram_bytes,
+    })
+}
+
+fn draw_info_tab(ui: &mut egui::Ui, state: &mut PlayerState, actions: &mut UiActions) {
     let s = i18n::tr(state.language);
     let dark = state.dark_theme;
-    let screen = ctx.screen_rect();
-    let drawer_w = 292.0f32.min((screen.width() - 16.0).max(220.0));
-    let top_y = theme::SPACING_MARGIN + 2.0;
-    let drawer_h = (screen.height() - top_y - BOTTOM_DOCK_CLEARANCE).max(180.0);
+    let p = theme::palette(dark);
 
-    // Smooth horizontal slide-in (`Motion::Expand` = 100ms ease-out).
-    let slide_offset = (1.0 - drawer_t) * (drawer_w + 16.0);
-    let x = screen.right() - drawer_w - theme::SPACING_MARGIN + slide_offset;
-
-    egui::Area::new(Id::new("right_control_drawer"))
-        .fixed_pos(Pos2::new(x, top_y))
-        .show(ctx, |ui| {
-            ui.set_opacity(drawer_t.clamp(0.0, 1.0));
-            theme::panel_card_frame(dark).show(ui, |ui| {
-                let inner_w = drawer_w - 16.0;
-                let inner_h = drawer_h - 16.0;
-                ui.set_min_size(Vec2::new(inner_w, inner_h));
-                ui.set_max_size(Vec2::new(inner_w, inner_h));
-
-                // Header row: gliding segmented tabs + crisp square close button
+    let Some(info) = resolve_info_snapshot(state) else {
+        theme::section_box_frame(dark).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.add_space(14.0);
+                let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                icons::paint_icon(ui.painter(), ic_rect, Icon::Info, p.text_muted);
+                ui.add_space(8.0);
+                ui.label(RichText::new(s.info_no_selection).color(p.text_muted).size(11.5));
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let tabs_w = (inner_w - 30.0).max(120.0);
-                    ui.allocate_ui(Vec2::new(tabs_w, 26.0), |ui| {
-                        let sel = match state.drawer_tab {
-                            DrawerTab::Parameters => 0,
-                            DrawerTab::Motion => 1,
-                            DrawerTab::Settings => 2,
-                        };
-                        if let Some(next) = widgets::gliding_segmented_tabs(
-                            ui,
-                            dark,
-                            Id::new("drawer_tabs"),
-                            &[s.tab_params, s.tab_motion, s.tab_options],
-                            sel,
-                        ) {
-                            state.drawer_tab = match next {
-                                0 => DrawerTab::Parameters,
-                                1 => DrawerTab::Motion,
-                                _ => DrawerTab::Settings,
-                            };
-                        }
-                    });
-
-                    if widgets::icon_button(ui, dark, "drawer_close", Icon::Close, false, 24.0)
-                        .on_hover_text(s.close)
-                        .clicked()
+                    if widgets::accent_button(
+                        ui,
+                        dark,
+                        "info_empty_open",
+                        Some(Icon::FolderOpen),
+                        s.open_model,
+                        116.0,
+                    )
+                    .clicked()
                     {
-                        state.drawer_open = false;
+                        actions.open_model_dialog = true;
+                    }
+                    if widgets::bar_chip(
+                        ui,
+                        dark,
+                        "info_empty_browse",
+                        Some(Icon::Grid),
+                        s.browse_folder,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        actions.open_folder_dialog = true;
                     }
                 });
-
-                ui.add_space(6.0);
-
-                match state.drawer_tab {
-                    DrawerTab::Parameters => draw_params_tab(ui, state, inner_w),
-                    DrawerTab::Motion => draw_motion_tab(ui, state),
-                    DrawerTab::Settings => draw_options_tab(ui, state, actions),
-                }
+                ui.add_space(10.0);
             });
         });
+        return;
+    };
+
+    let has_path = !info.file_path.as_os_str().is_empty();
+    let is_current_single = has_path
+        && state
+            .current_model_path
+            .as_ref()
+            .is_some_and(|cur| cur == &info.file_path);
+    let inspecting_other_model = has_path && (!is_current_single || state.view_mode == ViewMode::Grid);
+
+    let display_title = if !info.file_name.is_empty() {
+        info.file_name.clone()
+    } else {
+        info.file_path
+            .file_name()
+            .map(|x| x.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Model".to_string())
+    };
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+
+            // 1. Model Overview section
+            theme::section_box_frame(dark).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(s.info_section_overview)
+                            .color(p.text_muted)
+                            .size(11.0)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !info.format_label.is_empty() {
+                            egui::Frame::new()
+                                .fill(p.selection)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(CornerRadius::ZERO)
+                                .inner_margin(Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&info.format_label)
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(p.selection_text),
+                                    )
+                                    .on_hover_text(s.info_format);
+                                });
+                        }
+                        if inspecting_other_model && !is_current_single {
+                            egui::Frame::new()
+                                .fill(p.input_bg)
+                                .stroke(Stroke::new(1.0_f32, p.divider))
+                                .corner_radius(CornerRadius::ZERO)
+                                .inner_margin(Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(s.info_inspecting_grid_badge)
+                                            .size(9.5)
+                                            .color(p.text_muted),
+                                    );
+                                });
+                        }
+                    });
+                });
+
+                ui.add_space(5.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&display_title)
+                            .size(13.0)
+                            .strong()
+                            .color(p.text_primary),
+                    )
+                    .wrap(),
+                )
+                .on_hover_text(s.info_model_name);
+                ui.add_space(5.0);
+
+                if info.moc_version > 0 {
+                    widgets::info_kv_row(
+                        ui,
+                        dark,
+                        s.info_moc_version,
+                        &format!("v{}", info.moc_version),
+                        true,
+                    );
+                }
+                if let Some((cw, ch)) = info.canvas_size {
+                    widgets::info_kv_row(
+                        ui,
+                        dark,
+                        s.info_canvas_size,
+                        &format!("{} × {} px", cw.round() as i32, ch.round() as i32),
+                        true,
+                    );
+                }
+                if info.texture_count > 0 || !info.texture_dimensions.is_empty() {
+                    let count = info.texture_count.max(info.texture_dimensions.len());
+                    let dims_str = format_texture_dimensions(&info.texture_dimensions);
+                    let tex_val = if dims_str.is_empty() {
+                        format!("{count}")
+                    } else {
+                        format!("{count} ({dims_str})")
+                    };
+                    widgets::info_kv_row(ui, dark, s.info_textures, &tex_val, true);
+                }
+                if info.mesh_count > 0 {
+                    widgets::info_kv_row(
+                        ui,
+                        dark,
+                        s.info_meshes,
+                        &info.mesh_count.to_string(),
+                        true,
+                    );
+                }
+                if info.param_count > 0 {
+                    widgets::info_kv_row(
+                        ui,
+                        dark,
+                        s.info_params_count,
+                        &info.param_count.to_string(),
+                        true,
+                    );
+                }
+                if info.clip_count > 0 {
+                    widgets::info_kv_row(
+                        ui,
+                        dark,
+                        s.info_clips_count,
+                        &info.clip_count.to_string(),
+                        true,
+                    );
+                }
+                if info.expression_count > 0 {
+                    widgets::info_kv_row(
+                        ui,
+                        dark,
+                        s.info_expressions_count,
+                        &info.expression_count.to_string(),
+                        true,
+                    );
+                }
+                if info.hit_area_count > 0 {
+                    widgets::info_kv_row(
+                        ui,
+                        dark,
+                        s.info_hit_areas_count,
+                        &info.hit_area_count.to_string(),
+                        true,
+                    );
+                }
+                if info.gpu_vram_bytes > 0 {
+                    widgets::info_kv_row(
+                        ui,
+                        dark,
+                        s.info_vram_est,
+                        &format!("~{}", format_bytes(info.gpu_vram_bytes as u64)),
+                        true,
+                    );
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 2. File Information section
+            theme::section_box_frame(dark).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(s.info_section_file)
+                        .color(p.text_muted)
+                        .size(11.0)
+                        .strong(),
+                );
+                ui.add_space(5.0);
+
+                if !info.file_name.is_empty() {
+                    widgets::info_kv_row(ui, dark, s.info_file_name, &info.file_name, false);
+                }
+                if info.file_size_bytes > 0 {
+                    widgets::info_kv_row(
+                        ui,
+                        dark,
+                        s.info_file_size,
+                        &format_bytes(info.file_size_bytes),
+                        true,
+                    );
+                }
+                if info.modified_unix_secs > 0 {
+                    widgets::info_kv_row(
+                        ui,
+                        dark,
+                        s.info_modified_time,
+                        &format_unix_timestamp(info.modified_unix_secs),
+                        true,
+                    );
+                }
+                if info.folder_file_count > 0 {
+                    let summary = format!(
+                        "{} {} · {}",
+                        info.folder_file_count,
+                        s.info_files_unit,
+                        format_bytes(info.folder_total_bytes)
+                    );
+                    widgets::info_kv_row(ui, dark, s.info_folder_summary, &summary, true);
+                }
+
+                if has_path {
+                    let full_path_str = info.file_path.display().to_string();
+                    ui.add_space(5.0);
+                    ui.label(RichText::new(s.info_file_path).size(10.5).color(p.text_muted));
+                    ui.add_space(2.0);
+                    if widgets::info_path_box(
+                        ui,
+                        dark,
+                        "info_copy_full_path",
+                        &full_path_str,
+                        s.ctx_copy_path,
+                    ) {
+                        actions.copy_text = Some(full_path_str);
+                    }
+                }
+
+                if !info.folder_path.as_os_str().is_empty() {
+                    let dir_str = info.folder_path.display().to_string();
+                    ui.add_space(5.0);
+                    ui.label(RichText::new(s.info_parent_dir).size(10.5).color(p.text_muted));
+                    ui.add_space(2.0);
+                    if widgets::info_path_box(
+                        ui,
+                        dark,
+                        "info_copy_parent_dir",
+                        &dir_str,
+                        s.ctx_copy_path,
+                    ) {
+                        actions.copy_text = Some(dir_str);
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 3. Quick Actions section
+            theme::section_box_frame(dark).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(s.info_section_actions)
+                        .color(p.text_muted)
+                        .size(11.0)
+                        .strong(),
+                );
+                ui.add_space(6.0);
+
+                if has_path {
+                    if widgets::accent_button(
+                        ui,
+                        dark,
+                        "info_open_new_win_btn",
+                        Some(Icon::NewWindow),
+                        s.info_open_new_window,
+                        ui.available_width().max(140.0),
+                    )
+                    .clicked()
+                    {
+                        actions.open_in_new_window = Some(info.file_path.clone());
+                    }
+                    ui.add_space(6.0);
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    if inspecting_other_model {
+                        if widgets::bar_chip(
+                            ui,
+                            dark,
+                            "info_open_cur_btn",
+                            Some(Icon::Eye),
+                            s.info_open_in_current,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            actions.open_grid_model = Some(info.file_path.clone());
+                        }
+                    }
+                    if has_path {
+                        if widgets::bar_chip(
+                            ui,
+                            dark,
+                            "info_reveal_folder",
+                            Some(Icon::ExternalFolder),
+                            s.ctx_reveal_in_folder,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            actions.reveal_path = Some(info.file_path.clone());
+                        }
+                        if widgets::bar_chip(
+                            ui,
+                            dark,
+                            "info_copy_path_btn",
+                            Some(Icon::Copy),
+                            s.ctx_copy_path,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            actions.copy_text = Some(info.file_path.to_string_lossy().into_owned());
+                        }
+                    }
+                    if widgets::bar_chip(
+                        ui,
+                        dark,
+                        "info_copy_name_btn",
+                        Some(Icon::Copy),
+                        s.ctx_copy_name,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        actions.copy_text = Some(display_title.clone());
+                    }
+                    if is_current_single {
+                        if widgets::bar_chip(
+                            ui,
+                            dark,
+                            "info_reload_cur_btn",
+                            Some(Icon::Reload),
+                            s.ctx_reload_model,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            actions.reload_current_model = true;
+                        }
+                    }
+                });
+            });
+        });
+}
+
+/// Clamps a context menu anchor position inside `screen` so the popup never overflows off-screen.
+fn clamp_menu_pos(anchor: [f32; 2], menu_size: Vec2, screen: Rect) -> Pos2 {
+    let pad = 6.0;
+    let max_x = (screen.right() - menu_size.x - pad).max(screen.left() + pad);
+    let max_y = (screen.bottom() - menu_size.y - pad).max(screen.top() + pad);
+    Pos2::new(
+        anchor[0].clamp(screen.left() + pad, max_x),
+        anchor[1].clamp(screen.top() + pad, max_y),
+    )
+}
+
+/// Returns true if the user pressed Escape or clicked outside `menu_rect` to dismiss the menu.
+fn should_dismiss_context_menu(ctx: &egui::Context, menu_rect: Rect) -> bool {
+    ctx.input(|i| {
+        if i.key_pressed(egui::Key::Escape) {
+            return true;
+        }
+        let pressed_any = i.pointer.primary_pressed()
+            || i.pointer.secondary_pressed()
+            || i.pointer.button_pressed(egui::PointerButton::Middle);
+        if pressed_any {
+            if let Some(pos) = i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()) {
+                return !menu_rect.contains(pos);
+            }
+            return true;
+        }
+        false
+    })
+}
+
+fn draw_grid_context_menu(ctx: &egui::Context, state: &mut PlayerState, actions: &mut UiActions) {
+    let Some((entry_idx, anchor)) = state.grid_context_menu else {
+        return;
+    };
+    let Some(entry) = state.grid.entries.get(entry_idx).cloned() else {
+        state.grid_context_menu = None;
+        return;
+    };
+
+    let s = i18n::tr(state.language);
+    let dark = state.dark_theme;
+    let p = theme::palette(dark);
+    let screen = ctx.screen_rect();
+
+    let menu_id = Id::new("grid_tile_context_menu");
+    let last_size = ctx.data(|d| {
+        d.get_temp::<Vec2>(menu_id.with("sz"))
+            .unwrap_or(Vec2::new(220.0, 232.0))
+    });
+    let pos = clamp_menu_pos(anchor, last_size, screen);
+
+    let mut close_menu = false;
+    let area_resp = egui::Area::new(menu_id)
+        .order(Order::Tooltip)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            theme::panel_card_frame(dark)
+                .inner_margin(Margin::same(5))
+                .show(ui, |ui| {
+                    ui.set_min_width(214.0);
+                    ui.set_max_width(250.0);
+
+                    // Subtle model header inside menu
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        let title = elide_label(&entry.display_name, 152.0, 10.5);
+                        ui.label(
+                            RichText::new(title.as_ref())
+                                .size(10.5)
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(entry.kind.badge())
+                                    .monospace()
+                                    .size(9.5)
+                                    .color(p.text_muted),
+                            );
+                        });
+                    });
+                    widgets::dcc_menu_separator(ui, dark);
+
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "gctx_open_new_win",
+                        Some(Icon::NewWindow),
+                        s.ctx_open_new_window,
+                        "",
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.open_in_new_window = Some(entry.path.clone());
+                        close_menu = true;
+                    }
+
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "gctx_open_cur",
+                        Some(Icon::Eye),
+                        s.ctx_open_in_current,
+                        "",
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.open_grid_model = Some(entry.path.clone());
+                        close_menu = true;
+                    }
+
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "gctx_info",
+                        Some(Icon::Info),
+                        s.ctx_show_details,
+                        "",
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        state.drawer_tab = DrawerTab::Info;
+                        state.drawer_open = true;
+                        state.inspected_model_path = Some(entry.path.clone());
+                        actions.inspect_model = Some(entry.path.clone());
+                        close_menu = true;
+                    }
+
+                    widgets::dcc_menu_separator(ui, dark);
+
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "gctx_reveal",
+                        Some(Icon::ExternalFolder),
+                        s.ctx_reveal_in_folder,
+                        "",
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.reveal_path = Some(entry.path.clone());
+                        close_menu = true;
+                    }
+
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "gctx_copy_path",
+                        Some(Icon::Copy),
+                        s.ctx_copy_path,
+                        "",
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.copy_text = Some(entry.path.to_string_lossy().into_owned());
+                        close_menu = true;
+                    }
+
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "gctx_copy_name",
+                        Some(Icon::Copy),
+                        s.ctx_copy_name,
+                        "",
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.copy_text = Some(entry.display_name.clone());
+                        close_menu = true;
+                    }
+
+                    widgets::dcc_menu_separator(ui, dark);
+
+                    if !entry.top_folder.is_empty() {
+                        let already_filtered = state.grid.folder_filter.as_deref()
+                            == Some(entry.top_folder.as_str());
+                        if widgets::dcc_context_menu_item(
+                            ui,
+                            dark,
+                            "gctx_filter_folder",
+                            Some(Icon::Filter),
+                            s.ctx_filter_this_folder,
+                            "",
+                            already_filtered,
+                            true,
+                        )
+                        .on_hover_text(&entry.top_folder)
+                        .clicked()
+                        {
+                            state
+                                .grid
+                                .set_folder_filter(Some(entry.top_folder.clone()));
+                            close_menu = true;
+                        }
+                    }
+
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "gctx_reload",
+                        Some(Icon::Reload),
+                        s.ctx_reload_model,
+                        "",
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.reload_grid_entry = Some(entry_idx);
+                        close_menu = true;
+                    }
+                });
+        });
+
+    let rect = area_resp.response.rect;
+    ctx.data_mut(|d| d.insert_temp(menu_id.with("sz"), rect.size()));
+    if close_menu {
+        state.grid_context_menu = None;
+    } else if should_dismiss_context_menu(ctx, rect) {
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.data_mut(|d| d.insert_temp(Id::new("grid_ctx_suppress_click"), true));
+        }
+        state.grid_context_menu = None;
+    }
+}
+
+fn draw_single_context_menu(ctx: &egui::Context, state: &mut PlayerState, actions: &mut UiActions) {
+    let Some(anchor) = state.single_context_menu_pos else {
+        return;
+    };
+
+    let s = i18n::tr(state.language);
+    let dark = state.dark_theme;
+    let p = theme::palette(dark);
+    let screen = ctx.screen_rect();
+
+    let has_rig = state.rig.is_some();
+    let has_path = state.current_model_path.is_some();
+    let has_grid_dir = state.grid.root_dir.is_some();
+
+    let menu_id = Id::new("single_canvas_context_menu");
+    let last_size = ctx.data(|d| {
+        d.get_temp::<Vec2>(menu_id.with("sz"))
+            .unwrap_or(Vec2::new(236.0, 420.0))
+    });
+    let pos = clamp_menu_pos(anchor, last_size, screen);
+
+    let mut close_menu = false;
+    let area_resp = egui::Area::new(menu_id)
+        .order(Order::Tooltip)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            theme::panel_card_frame(dark)
+                .inner_margin(Margin::same(5))
+                .show(ui, |ui| {
+                    ui.set_min_width(226.0);
+                    ui.set_max_width(256.0);
+
+                    // Model file & inspector actions
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "sctx_reveal",
+                        Some(Icon::ExternalFolder),
+                        s.ctx_reveal_in_folder,
+                        "",
+                        false,
+                        has_path,
+                    )
+                    .clicked()
+                    {
+                        actions.reveal_path = state.current_model_path.clone();
+                        close_menu = true;
+                    }
+
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "sctx_copy_path",
+                        Some(Icon::Copy),
+                        s.ctx_copy_path,
+                        "",
+                        false,
+                        has_path,
+                    )
+                    .clicked()
+                    {
+                        if let Some(ref mp) = state.current_model_path {
+                            actions.copy_text = Some(mp.to_string_lossy().into_owned());
+                        }
+                        close_menu = true;
+                    }
+
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "sctx_inspector",
+                        Some(Icon::Info),
+                        s.ctx_details_window,
+                        "Tab",
+                        state.drawer_open,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        state.drawer_open = !state.drawer_open;
+                        if state.drawer_open {
+                            if let Some(ref mp) = state.current_model_path {
+                                state.drawer_tab = DrawerTab::Info;
+                                state.inspected_model_path = Some(mp.clone());
+                                actions.inspect_model = Some(mp.clone());
+                            }
+                        }
+                        close_menu = true;
+                    }
+
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "sctx_reload",
+                        Some(Icon::Reload),
+                        s.ctx_reload_model,
+                        "",
+                        false,
+                        has_path,
+                    )
+                    .clicked()
+                    {
+                        actions.reload_current_model = true;
+                        close_menu = true;
+                    }
+
+                    widgets::dcc_menu_separator(ui, dark);
+
+                    // Open / browse / view switch
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "sctx_open_model",
+                        Some(Icon::FolderOpen),
+                        s.open_model,
+                        "O",
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.open_model_dialog = true;
+                        close_menu = true;
+                    }
+
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "sctx_browse_folder",
+                        Some(Icon::Grid),
+                        s.browse_folder,
+                        "B",
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.open_folder_dialog = true;
+                        close_menu = true;
+                    }
+
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "sctx_toggle_grid",
+                        Some(Icon::Grid),
+                        s.ctx_toggle_grid,
+                        "G",
+                        false,
+                        has_grid_dir,
+                    )
+                    .clicked()
+                    {
+                        actions.toggle_grid_view = true;
+                        close_menu = true;
+                    }
+
+                    widgets::dcc_menu_separator(ui, dark);
+
+                    // Playback & viewport reset
+                    let play_label = if state.playing { s.ctx_pause } else { s.ctx_play };
+                    let play_ic = if state.playing { Icon::Pause } else { Icon::Play };
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "sctx_play_pause",
+                        Some(play_ic),
+                        play_label,
+                        "Space",
+                        false,
+                        has_rig,
+                    )
+                    .clicked()
+                    {
+                        state.playing = !state.playing;
+                        close_menu = true;
+                    }
+
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "sctx_reset_view",
+                        Some(Icon::Fit),
+                        s.ctx_reset_view,
+                        "R",
+                        false,
+                        has_rig,
+                    )
+                    .clicked()
+                    {
+                        actions.reset_camera = true;
+                        close_menu = true;
+                    }
+
+                    widgets::dcc_menu_separator(ui, dark);
+
+                    // Background mode inline items
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(s.ctx_background)
+                                .size(10.0)
+                                .color(p.text_muted)
+                                .strong(),
+                        );
+                    });
+                    for mode in BackgroundMode::ALL {
+                        let checked = state.background == mode;
+                        let sc = if mode == BackgroundMode::Transparent {
+                            "D"
+                        } else {
+                            ""
+                        };
+                        if widgets::dcc_context_menu_item(
+                            ui,
+                            dark,
+                            ("sctx_bg", mode as u8),
+                            Some(bg_icon(mode)),
+                            mode.label(state.language),
+                            sc,
+                            checked,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            actions.select_background = Some(mode);
+                            close_menu = true;
+                        }
+                    }
+
+                    widgets::dcc_menu_separator(ui, dark);
+
+                    // Window & HUD toggles
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "sctx_topmost",
+                        Some(Icon::Pin(state.always_on_top)),
+                        s.ctx_topmost,
+                        "T",
+                        state.always_on_top,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.toggle_always_on_top = true;
+                        close_menu = true;
+                    }
+
+                    if widgets::dcc_context_menu_item(
+                        ui,
+                        dark,
+                        "sctx_fps",
+                        Some(Icon::Eye),
+                        s.ctx_show_fps,
+                        "F",
+                        state.show_fps,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        state.show_fps = !state.show_fps;
+                        close_menu = true;
+                    }
+                });
+        });
+
+    let rect = area_resp.response.rect;
+    ctx.data_mut(|d| d.insert_temp(menu_id.with("sz"), rect.size()));
+    if close_menu || should_dismiss_context_menu(ctx, rect) {
+        state.single_context_menu_pos = None;
+    }
 }
 
 fn draw_params_tab(ui: &mut egui::Ui, state: &mut PlayerState, inner_w: f32) {
@@ -823,6 +1797,51 @@ fn draw_motion_tab(ui: &mut egui::Ui, state: &mut PlayerState) {
         });
 }
 
+fn format_gpu_option_label(gpu: &GpuAdapterOption) -> String {
+    let base = if gpu.vram_mb >= 1024 {
+        format!("{} ({:.1} GB)", gpu.name, gpu.vram_mb as f64 / 1024.0)
+    } else if gpu.vram_mb > 0 {
+        format!("{} ({} MB)", gpu.name, gpu.vram_mb)
+    } else {
+        gpu.name.clone()
+    };
+    if gpu.is_software && !gpu.name.to_ascii_lowercase().contains("software") {
+        format!("{base} [SW]")
+    } else {
+        base
+    }
+}
+
+fn platform_backend_choices(s: &i18n::Strings) -> Vec<(&'static str, &'static str)> {
+    #[cfg(target_os = "windows")]
+    {
+        vec![
+            ("auto", s.backend_auto),
+            ("d3d12", "Direct3D 12"),
+            ("d3d11", "Direct3D 11"),
+            ("vulkan", "Vulkan"),
+            ("software", s.backend_software),
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            ("auto", s.backend_auto),
+            ("metal", "Metal"),
+            ("software", s.backend_software),
+        ]
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        vec![
+            ("auto", s.backend_auto),
+            ("opengl", "OpenGL"),
+            ("vulkan", "Vulkan"),
+            ("software", s.backend_software),
+        ]
+    }
+}
+
 fn draw_options_tab(ui: &mut egui::Ui, state: &mut PlayerState, actions: &mut UiActions) {
     let s = i18n::tr(state.language);
     let dark = state.dark_theme;
@@ -954,20 +1973,118 @@ fn draw_options_tab(ui: &mut egui::Ui, state: &mut PlayerState, actions: &mut Ui
 
             ui.add_space(6.0);
 
-            // Runtime section
+            // Graphics & Runtime section
             theme::section_box_frame(dark).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(RichText::new(s.section_runtime).color(p.text_muted).size(11.0).strong());
-                ui.add_space(3.0);
+                ui.add_space(5.0);
+
+                // Graphics Adapter (GPU) selector
+                ui.label(RichText::new(s.gpu_adapter_label).color(p.text_primary).size(11.0));
+                ui.add_space(2.0);
+                let combo_w = (ui.available_width() - 4.0).max(160.0);
+                let selected_gpu_text = match state.selected_gpu_luid {
+                    None => s.gpu_auto_high_perf.to_string(),
+                    Some(luid) => state
+                        .available_gpus
+                        .iter()
+                        .find(|g| g.luid == luid)
+                        .map(format_gpu_option_label)
+                        .unwrap_or_else(|| format!("GPU 0x{luid:X}")),
+                };
+                let gpus_snapshot = state.available_gpus.clone();
+                let mut next_gpu_luid = state.selected_gpu_luid;
+                egui::ComboBox::from_id_salt("opt_gpu_adapter_combo")
+                    .width(combo_w)
+                    .selected_text(RichText::new(selected_gpu_text).size(11.0))
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(next_gpu_luid.is_none(), s.gpu_auto_high_perf)
+                            .clicked()
+                        {
+                            next_gpu_luid = None;
+                        }
+                        for gpu in &gpus_snapshot {
+                            let lbl = format_gpu_option_label(gpu);
+                            if ui
+                                .selectable_label(next_gpu_luid == Some(gpu.luid), lbl)
+                                .clicked()
+                            {
+                                next_gpu_luid = Some(gpu.luid);
+                            }
+                        }
+                    });
+                if next_gpu_luid != state.selected_gpu_luid {
+                    state.selected_gpu_luid = next_gpu_luid;
+                    actions.select_gpu_luid = Some(next_gpu_luid);
+                }
+
+                ui.add_space(6.0);
+
+                // Render Backend selector
+                ui.label(RichText::new(s.render_backend_label).color(p.text_primary).size(11.0));
+                ui.add_space(2.0);
+                let backend_choices = platform_backend_choices(s);
+                let current_backend_label = backend_choices
+                    .iter()
+                    .find(|(id, _)| id.eq_ignore_ascii_case(&state.selected_backend_id))
+                    .map(|(_, lbl)| *lbl)
+                    .unwrap_or(s.backend_auto);
+                let mut next_backend: Option<String> = None;
+                egui::ComboBox::from_id_salt("opt_render_backend_combo")
+                    .width(combo_w)
+                    .selected_text(RichText::new(current_backend_label).size(11.0))
+                    .show_ui(ui, |ui| {
+                        for &(id, lbl) in &backend_choices {
+                            let active = state.selected_backend_id.eq_ignore_ascii_case(id);
+                            if ui.selectable_label(active, lbl).clicked() && !active {
+                                next_backend = Some(id.to_string());
+                            }
+                        }
+                    });
+                if let Some(nb) = next_backend {
+                    state.selected_backend_id = nb.clone();
+                    actions.select_backend_id = Some(nb);
+                }
+
+                if !state.backend_label.is_empty() {
+                    ui.add_space(5.0);
+                    egui::Frame::new()
+                        .fill(p.input_bg)
+                        .stroke(Stroke::new(1.0_f32, p.divider))
+                        .corner_radius(CornerRadius::ZERO)
+                        .inner_margin(Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(s.active_renderer_label)
+                                        .size(10.0)
+                                        .color(p.text_muted),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&state.backend_label)
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(p.highlight),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
                 if let Some(rig) = state.rig.as_ref() {
                     ui.label(
                         RichText::new(format!("{} · {}", rig.meta.display_name, rig.meta.model_kind_label))
                             .size(11.0)
                             .color(p.text_primary),
                     );
-                }
-                if !state.backend_label.is_empty() {
-                    ui.label(RichText::new(&state.backend_label).size(10.5).color(p.text_muted));
                 }
                 let core_str = if state.cubism_core_version != 0 {
                     let v = state.cubism_core_version;
@@ -1015,7 +2132,7 @@ fn draw_options_tab(ui: &mut egui::Ui, state: &mut PlayerState, actions: &mut Ui
                             egui::Frame::new()
                                 .fill(p.input_bg)
                                 .stroke(egui::Stroke::new(1.0_f32, p.divider))
-                                .corner_radius(egui::CornerRadius::same(3))
+                                .corner_radius(CornerRadius::ZERO)
                                 .inner_margin(Margin::symmetric(5, 1))
                                 .show(ui, |ui| {
                                     ui.label(
@@ -1064,11 +2181,11 @@ fn fps_badge_text_and_color(state: &PlayerState) -> (String, Color32) {
 fn draw_fps_pill(ctx: &egui::Context, state: &PlayerState) {
     let (text, color) = fps_badge_text_and_color(state);
     egui::Area::new(Id::new("fps_hud_pill"))
-        .anchor(Align2::LEFT_TOP, Vec2::new(10.0, 10.0))
+        .anchor(Align2::LEFT_TOP, Vec2::new(0.0, 0.0))
         .interactable(false)
         .show(ctx, |ui| {
             theme::floating_bar_frame(state.dark_theme)
-                .inner_margin(Margin::symmetric(8, 3))
+                .inner_margin(Margin::symmetric(7, 3))
                 .show(ui, |ui| {
                     ui.label(RichText::new(text).monospace().size(11.0).color(color));
                 });
@@ -1098,16 +2215,22 @@ fn draw_grid_top_bar(ctx: &egui::Context, state: &mut PlayerState, actions: &mut
     let dark = state.dark_theme;
     let p = theme::palette(dark);
     let screen = ctx.screen_rect();
-    let bar_w = (screen.width() - 20.0).max(260.0);
+    let bar_w = screen.width().max(260.0);
 
-    egui::Area::new(Id::new("grid_top_bar"))
-        .fixed_pos(Pos2::new(10.0, 8.0))
+    let bar_frame = egui::Frame::new()
+        .fill(widgets::with_alpha(p.panel_bg, if dark { 244 } else { 248 }))
+        .stroke(Stroke::new(1.0_f32, p.divider))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(8, 4));
+
+    let area_resp = egui::Area::new(Id::new("grid_top_bar"))
+        .order(Order::Foreground)
+        .interactable(true)
+        .fixed_pos(Pos2::new(0.0, 0.0))
         .show(ctx, |ui| {
-            theme::floating_bar_frame(dark)
-                .inner_margin(Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.set_min_width(bar_w - 16.0);
-                    ui.set_max_width(bar_w - 16.0);
+            bar_frame.show(ui, |ui| {
+                    ui.set_min_size(Vec2::new((bar_w - 16.0).max(200.0), GRID_TOP_BAR_HEIGHT - 8.0));
+                    ui.set_max_size(Vec2::new((bar_w - 16.0).max(200.0), GRID_TOP_BAR_HEIGHT - 8.0));
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
 
@@ -1206,21 +2329,23 @@ fn draw_grid_top_bar(ctx: &egui::Context, state: &mut PlayerState, actions: &mut
                                 .response
                                 .on_hover_text(s.grid_cols_tip);
 
-                            // Sort direction toggle (↑ / ↓)
-                            let dir_symbol = if state.grid.sort_desc { "↓" } else { "↑" };
+                            // Sort direction toggle (crisp vector SortAsc / SortDesc icon)
+                            let dir_icon = if state.grid.sort_desc {
+                                Icon::SortDesc
+                            } else {
+                                Icon::SortAsc
+                            };
                             let dir_tip = if state.grid.sort_desc {
                                 s.grid_sort_desc_tip
                             } else {
                                 s.grid_sort_asc_tip
                             };
-                            if widgets::fixed_mono_chip(
+                            if widgets::icon_button(
                                 ui,
                                 dark,
                                 "grid_sort_dir",
-                                dir_symbol,
+                                dir_icon,
                                 state.grid.sort_desc,
-                                true,
-                                24.0,
                                 22.0,
                             )
                             .on_hover_text(dir_tip)
@@ -1433,8 +2558,9 @@ fn draw_grid_top_bar(ctx: &egui::Context, state: &mut PlayerState, actions: &mut
                             );
                         });
                     });
-                });
+            });
         });
+    ctx.data_mut(|d| d.insert_temp(Id::new("grid_top_bar_rect"), area_resp.response.rect));
 }
 
 /// Truncates `text` to fit within `max_px` using fast display-width units (CJK = 2, ASCII = 1),
@@ -1465,6 +2591,295 @@ fn elide_label(text: &str, max_px: f32, font_sz: f32) -> std::borrow::Cow<'_, st
     std::borrow::Cow::Owned(out)
 }
 
+/// Truncates `text` to at most 2 neat wrapped lines (using fast display-width units: CJK = 2,
+/// ASCII = 1) with an ellipsis if it exceeds the budget.
+fn truncate_two_lines(text: &str, max_units_total: usize) -> std::borrow::Cow<'_, str> {
+    let mut units = 0usize;
+    let mut cut_byte = text.len();
+    let mut overflow = false;
+    for (byte_idx, ch) in text.char_indices() {
+        let w = if ch.is_ascii() { 1 } else { 2 };
+        if units + w > max_units_total {
+            overflow = true;
+            break;
+        }
+        units += w;
+        if units + 1 <= max_units_total {
+            cut_byte = byte_idx + ch.len_utf8();
+        }
+    }
+    if !overflow {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(cut_byte + 3);
+    out.push_str(&text[..cut_byte]);
+    out.push('…');
+    std::borrow::Cow::Owned(out)
+}
+
+/// Returns `true` when pointer hover/clicks over the Grid viewport are occluded by a foreground
+/// HUD bar (bottom dock, top bar), another egui layer, a context menu, or an open popup.
+fn is_grid_pointer_blocked(
+    pointer_pos: Option<Pos2>,
+    dock_rect: Option<Rect>,
+    top_bar_rect: Option<Rect>,
+    top_layer_at_pointer: Option<egui::LayerId>,
+    grid_layer_id: egui::LayerId,
+    context_menu_open: bool,
+    any_popup_open: bool,
+) -> bool {
+    if context_menu_open || any_popup_open {
+        return true;
+    }
+    if let Some(pt) = pointer_pos {
+        if dock_rect.is_some_and(|r| r.contains(pt)) {
+            return true;
+        }
+        if top_bar_rect.is_some_and(|r| r.contains(pt)) {
+            return true;
+        }
+        if top_layer_at_pointer.is_some_and(|lid| lid != grid_layer_id) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes a clamped top-left position for the translucent hover info card near `cursor`,
+/// strictly inside `screen` and strictly above `bottom_limit` (above the bottom dock).
+fn compute_hover_card_pos(
+    cursor: Pos2,
+    card_size: Vec2,
+    screen: Rect,
+    top_limit: f32,
+    bottom_limit: f32,
+) -> Pos2 {
+    let pad = 8.0;
+    let offset_x = 14.0;
+    let offset_y = 16.0;
+
+    let mut x = cursor.x + offset_x;
+    if x + card_size.x > screen.right() - pad {
+        x = cursor.x - card_size.x - offset_x;
+    }
+    let max_x = (screen.right() - card_size.x - pad).max(screen.left() + pad);
+    x = x.clamp(screen.left() + pad, max_x);
+
+    let mut y = cursor.y + offset_y;
+    if y + card_size.y > bottom_limit {
+        y = cursor.y - card_size.y - 12.0;
+    }
+    let min_y = top_limit.max(screen.top() + pad);
+    let max_y = (bottom_limit - card_size.y).max(min_y);
+    y = y.clamp(min_y, max_y);
+
+    Pos2::new(x, y)
+}
+
+/// Renders a refined semi-transparent frosted-glass info floating card for the hovered Grid tile.
+fn draw_grid_hover_card(
+    ctx: &egui::Context,
+    state: &PlayerState,
+    entry_idx: usize,
+    cursor: Pos2,
+    dock_rect: Option<Rect>,
+) {
+    let Some(entry) = state.grid.entries.get(entry_idx) else {
+        return;
+    };
+    let s = i18n::tr(state.language);
+    let dark = state.dark_theme;
+    let p = theme::palette(dark);
+    let screen = ctx.screen_rect();
+
+    let card_id = Id::new("grid_hover_info_card");
+    let last_size = ctx.data(|d| {
+        d.get_temp::<Vec2>(card_id.with("sz"))
+            .unwrap_or(Vec2::new(286.0, 96.0))
+    });
+    let top_limit = GRID_TOP_BAR_HEIGHT + 6.0;
+    let bottom_limit = dock_rect
+        .map_or(screen.bottom() - BOTTOM_DOCK_CLEARANCE, |r| r.top())
+        - 8.0;
+    let pos = compute_hover_card_pos(cursor, last_size, screen, top_limit, bottom_limit);
+
+    let (glass_fill, outer_border, specular_top, hairline_col, shadow_col) = if dark {
+        (
+            Color32::from_rgba_unmultiplied(18, 20, 26, 214),
+            Color32::from_white_alpha(34),
+            Color32::from_white_alpha(26),
+            Color32::from_white_alpha(20),
+            Color32::from_black_alpha(96),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(248, 249, 252, 224),
+            Color32::from_black_alpha(32),
+            Color32::from_white_alpha(180),
+            Color32::from_black_alpha(18),
+            Color32::from_black_alpha(30),
+        )
+    };
+
+    let err_msg = match state.grid.slot_state(entry_idx) {
+        Some(GridSlot::Failed(err)) => Some(err.as_str()),
+        _ => None,
+    };
+
+    let card_frame = egui::Frame::new()
+        .fill(glass_fill)
+        .stroke(Stroke::new(1.0_f32, outer_border))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(10, 9))
+        .shadow(egui::Shadow {
+            offset: [0, if dark { 4 } else { 3 }],
+            blur: if dark { 14 } else { 12 },
+            spread: 0,
+            color: shadow_col,
+        });
+
+    let area_resp = egui::Area::new(card_id)
+        .order(Order::Tooltip)
+        .interactable(false)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            let inner_resp = card_frame.show(ui, |ui| {
+                let inner_w = 276.0;
+                ui.set_min_width(inner_w);
+                ui.set_max_width(300.0);
+
+                // Header row: bold elided display name + format badge + optional file size
+                let size_str = (entry.file_size > 0).then(|| format_bytes(entry.file_size));
+                let badge = entry.kind.badge();
+                let meta_w = (badge.len() as f32 * 6.0 + 14.0)
+                    + size_str
+                        .as_ref()
+                        .map_or(0.0, |st| st.len() as f32 * 6.0 + 10.0);
+                let title_max_px = (inner_w - meta_w - 8.0).max(80.0);
+                let title = elide_label(&entry.display_name, title_max_px, 12.0);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(title.as_ref())
+                            .size(12.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if let Some(ref sz) = size_str {
+                            ui.label(
+                                RichText::new(sz)
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(p.text_muted),
+                            );
+                        }
+                        egui::Frame::new()
+                            .fill(if dark {
+                                Color32::from_white_alpha(12)
+                            } else {
+                                Color32::from_black_alpha(10)
+                            })
+                            .stroke(Stroke::new(1.0_f32, hairline_col))
+                            .corner_radius(CornerRadius::ZERO)
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(badge)
+                                        .monospace()
+                                        .size(9.5)
+                                        .color(p.selection_text),
+                                );
+                            });
+                    });
+                });
+
+                // Compact path row (neatly clamped to <= 2 lines)
+                if !entry.rel_dir.is_empty() {
+                    ui.add_space(4.0);
+                    let path_clean = truncate_two_lines(&entry.rel_dir, 82);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(path_clean.as_ref())
+                                .size(10.5)
+                                .color(p.text_muted),
+                        )
+                        .wrap(),
+                    );
+                }
+
+                // Optional failure detail
+                if let Some(err) = err_msg {
+                    ui.add_space(4.0);
+                    let err_summary = truncate_two_lines(err, 82);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{}: {}", s.grid_tile_failed, err_summary))
+                                .size(10.5)
+                                .color(Color32::from_rgb(0xE0, 0x6C, 0x75)),
+                        )
+                        .wrap(),
+                    );
+                }
+
+                // Subtle 1px hairline divider
+                ui.add_space(6.0);
+                let (div_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width().max(inner_w), 1.0), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(div_rect.left(), div_rect.center().y),
+                        Pos2::new(div_rect.right(), div_rect.center().y),
+                    ],
+                    Stroke::new(1.0_f32, hairline_col),
+                );
+                ui.add_space(5.0);
+
+                // Compact single-line footer hints
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(
+                        RichText::new(s.grid_hint_lmb)
+                            .size(10.0)
+                            .strong()
+                            .color(p.selection_text),
+                    );
+                    ui.label(
+                        RichText::new(s.grid_hint_open_new)
+                            .size(10.0)
+                            .color(p.text_muted),
+                    );
+                    ui.label(RichText::new("·").size(10.0).color(p.text_muted));
+                    ui.label(
+                        RichText::new(s.grid_hint_rmb)
+                            .size(10.0)
+                            .strong()
+                            .color(p.selection_text),
+                    );
+                    ui.label(
+                        RichText::new(s.grid_hint_menu)
+                            .size(10.0)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+
+            // Crisp 1px inner specular top highlight along the glass card edge
+            let r = inner_resp.response.rect;
+            ui.painter().line_segment(
+                [
+                    Pos2::new(r.left() + 1.0, r.top() + 1.0),
+                    Pos2::new(r.right() - 1.0, r.top() + 1.0),
+                ],
+                Stroke::new(1.0_f32, specular_top),
+            );
+        });
+
+    ctx.data_mut(|d| d.insert_temp(card_id.with("sz"), area_resp.response.rect.size()));
+}
+
 fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mut UiActions) {
     let s = i18n::tr(state.language);
     let dark = state.dark_theme;
@@ -1476,10 +2891,10 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
     state.grid.visible_placements.clear();
     state.grid.prefetch_indices.clear();
 
-    let top = 8.0 + GRID_TOP_BAR_HEIGHT + 8.0;
-    let bottom = (screen.height() - BOTTOM_DOCK_CLEARANCE - 6.0).max(top + 80.0);
-    let left = 10.0;
-    let right = (screen.width() - 10.0).max(left + 120.0);
+    let top = GRID_TOP_BAR_HEIGHT;
+    let bottom = screen.height().max(top + 80.0);
+    let left = 0.0;
+    let right = screen.width().max(120.0);
     let area_rect = Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom));
 
     if state.grid.filtered.is_empty() {
@@ -1503,13 +2918,13 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
     }
 
     let filtered_count = state.grid.filtered.len();
-    // Reserve scrollbar clearance consistently BEFORE ScrollArea so column-change scroll anchors
-    // calculate the exact `row_stride` and apply on the very first frame with zero bounce!
-    let avail_w = (area_rect.width() - 10.0).max(120.0);
+    // Flush full-bleed edge-to-edge width (zero outer margins/gutters).
+    let avail_w = area_rect.width().max(120.0);
     let (cols, gap, tile_w, tile_h, total_rows) =
         compute_grid_metrics(avail_w, state.grid.columns, filtered_count);
     let row_stride = tile_h + gap;
     let total_h = (total_rows as f32 * row_stride - gap).max(0.0);
+    let scroll_content_h = total_h + BOTTOM_DOCK_CLEARANCE;
     state.grid.last_row_stride = row_stride;
     state.grid.current_tex_dim = ideal_grid_tex_dim(tile_w * ppp);
 
@@ -1526,7 +2941,13 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
     let show_badge = !dense_micro && tile_w >= 115.0;
     let title_font_sz = if tile_w >= 115.0 { 11.5 } else { 10.5 };
 
+    let dock_rect = ctx.data(|d| d.get_temp::<Rect>(Id::new("unified_bottom_dock_rect")));
+    let top_bar_rect = ctx.data(|d| d.get_temp::<Rect>(Id::new("grid_top_bar_rect")));
+    let any_popup_open = ctx.memory(|m| m.any_popup_open());
+    let mut hovered_card_target: Option<(usize, Pos2)> = None;
+
     egui::Area::new(Id::new("grid_scroll_viewport"))
+        .order(Order::Middle)
         .fixed_pos(area_rect.min)
         .show(ctx, |ui| {
             ui.set_min_size(area_rect.size());
@@ -1569,8 +2990,9 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
                 // Single grid-wide interaction rect -> O(1) arithmetic hit-testing instead of
                 // 200+ per-tile `ui.interact` & `animate_bool` calls every frame!
                 let (base_rect, base_resp) =
-                    ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::click());
+                    ui.allocate_exact_size(Vec2::new(avail_w, scroll_content_h), Sense::click());
 
+                let seamless = gap <= 0.01;
                 let col_stride = tile_w + gap;
                 let hit_test_grid = |pt: Pos2| -> Option<usize> {
                     if !clip_logical.contains(pt) {
@@ -1578,32 +3000,77 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
                     }
                     let rx = pt.x - base_rect.left();
                     let ry = pt.y - base_rect.top();
-                    if rx < 0.0 || ry < 0.0 {
+                    if rx < 0.0 || ry < 0.0 || rx >= avail_w {
                         return None;
                     }
-                    let c = (rx / col_stride).floor() as usize;
+                    let c = if seamless {
+                        ((rx / col_stride).floor() as usize).min(cols - 1)
+                    } else {
+                        (rx / col_stride).floor() as usize
+                    };
                     let r = (ry / row_stride).floor() as usize;
                     if c >= cols || r >= total_rows {
                         return None;
                     }
-                    // Reject clicks/hovers inside the gap between cards.
-                    if (rx - c as f32 * col_stride) > tile_w || (ry - r as f32 * row_stride) > tile_h {
+                    // Reject clicks/hovers inside the gap between cards (when non-seamless).
+                    if !seamless
+                        && ((rx - c as f32 * col_stride) > tile_w
+                            || (ry - r as f32 * row_stride) > tile_h)
+                    {
                         return None;
                     }
                     let pos = r * cols + c;
                     (pos < filtered_count).then_some(pos)
                 };
 
-                let hover_pt = base_resp.hover_pos();
+                let menu_open = state.grid_context_menu.is_some();
+                let suppress_click_id = Id::new("grid_ctx_suppress_click");
+                let suppress_click = ctx.data(|d| d.get_temp::<bool>(suppress_click_id).unwrap_or(false));
+                let grid_layer_id = ui.layer_id();
+
+                let raw_hover_pt = base_resp.hover_pos();
+                let hover_blocked = is_grid_pointer_blocked(
+                    raw_hover_pt,
+                    dock_rect,
+                    top_bar_rect,
+                    raw_hover_pt.and_then(|pt| ctx.layer_id_at(pt)),
+                    grid_layer_id,
+                    menu_open,
+                    any_popup_open,
+                );
+                let hover_pt = if hover_blocked { None } else { raw_hover_pt };
                 let hovered_pos = hover_pt.and_then(hit_test_grid);
                 if hovered_pos.is_some() {
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
                 }
-                if base_resp.clicked() {
-                    if let Some(click_pos) = base_resp.interact_pointer_pos().and_then(hit_test_grid) {
-                        let entry_idx = state.grid.filtered[click_pos];
-                        actions.open_grid_model = Some(state.grid.entries[entry_idx].path.clone());
+
+                let interact_pt = base_resp.interact_pointer_pos();
+                let click_blocked = is_grid_pointer_blocked(
+                    interact_pt,
+                    dock_rect,
+                    top_bar_rect,
+                    interact_pt.and_then(|pt| ctx.layer_id_at(pt)),
+                    grid_layer_id,
+                    menu_open,
+                    any_popup_open,
+                );
+                if !click_blocked && base_resp.secondary_clicked() {
+                    if let Some(pt) = interact_pt {
+                        if let Some(click_pos) = hit_test_grid(pt) {
+                            let entry_idx = state.grid.filtered[click_pos];
+                            state.grid_context_menu = Some((entry_idx, [pt.x, pt.y]));
+                        } else {
+                            state.grid_context_menu = None;
+                        }
                     }
+                } else if !click_blocked && base_resp.clicked() && !suppress_click {
+                    if let Some(click_pos) = interact_pt.and_then(hit_test_grid) {
+                        let entry_idx = state.grid.filtered[click_pos];
+                        actions.open_in_new_window = Some(state.grid.entries[entry_idx].path.clone());
+                    }
+                }
+                if suppress_click && !ctx.input(|i| i.pointer.primary_down()) {
+                    ctx.data_mut(|d| d.insert_temp(suppress_click_id, false));
                 }
 
                 let first_row = ((viewport.min.y / row_stride).floor().max(0.0) as usize)
@@ -1653,17 +3120,38 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
                     }
                 }
 
-                let r_card = CornerRadius::same(if dense_micro { 4 } else { theme::CORNER_PANEL });
-                let r_caption = CornerRadius {
-                    nw: 0,
-                    ne: 0,
-                    sw: theme::CORNER_PANEL,
-                    se: theme::CORNER_PANEL,
+                let r_card = CornerRadius::ZERO;
+                let r_caption = CornerRadius::ZERO;
+                let caption_bg = widgets::with_alpha(p.panel_bg, if dark { 216 } else { 232 });
+                let divider_stroke = Stroke::new(
+                    1.0_f32,
+                    if dark {
+                        Color32::from_white_alpha(13)
+                    } else {
+                        Color32::from_black_alpha(15)
+                    },
+                );
+                let idle_border_stroke = Stroke::new(
+                    1.0_f32,
+                    if dark {
+                        Color32::from_white_alpha(13)
+                    } else {
+                        Color32::from_black_alpha(15)
+                    },
+                );
+                let hover_veil = if dark {
+                    Color32::from_white_alpha(12)
+                } else {
+                    Color32::from_black_alpha(10)
                 };
-                let caption_bg = widgets::with_alpha(p.panel_bg, if dark { 212 } else { 228 });
-                let divider_stroke = Stroke::new(1.0_f32, widgets::with_alpha(p.divider, 180));
-                let idle_border_stroke = Stroke::new(1.0_f32, p.border);
-                let hover_border_stroke = Stroke::new(1.5_f32, p.accent);
+                let hover_border_stroke = Stroke::new(
+                    1.0_f32,
+                    if dark {
+                        Color32::from_white_alpha(48)
+                    } else {
+                        Color32::from_black_alpha(44)
+                    },
+                );
                 let badge_bg = widgets::with_alpha(p.input_bg, 190);
                 let title_font = FontId::proportional(title_font_sz);
                 let badge_font = FontId::monospace(9.5);
@@ -1682,16 +3170,32 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
                         }
                         let entry_idx = state.grid.filtered[pos];
                         let raw_min_x = base_rect.left() + c as f32 * col_stride;
+                        let raw_max_x = if seamless && c + 1 == cols {
+                            base_rect.right()
+                        } else if seamless {
+                            base_rect.left() + (c + 1) as f32 * col_stride
+                        } else {
+                            raw_min_x + tile_w
+                        };
                         let raw_min_y = base_rect.top() + r as f32 * row_stride;
+                        let raw_max_y = if seamless {
+                            base_rect.top() + (r + 1) as f32 * row_stride
+                        } else {
+                            raw_min_y + tile_h
+                        };
                         let tile_rect = Rect::from_min_max(
                             Pos2::new(snap_pt(raw_min_x), snap_pt(raw_min_y)),
-                            Pos2::new(snap_pt(raw_min_x + tile_w), snap_pt(raw_min_y + tile_h)),
+                            Pos2::new(snap_pt(raw_max_x), snap_pt(raw_max_y)),
                         );
                         if !tile_rect.intersects(clip_logical) {
                             continue;
                         }
 
                         let hovered = hovered_pos == Some(pos);
+                        let ctx_selected = state
+                            .grid_context_menu
+                            .is_some_and(|(idx, _)| idx == entry_idx);
+                        let highlighted = hovered || ctx_selected;
                         let (model_rect, caption_rect) = if dense_micro {
                             (tile_rect, Rect::NOTHING)
                         } else {
@@ -1704,12 +3208,10 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
                             )
                         };
 
+                        if highlighted {
+                            painter.rect_filled(model_rect, r_card, hover_veil);
+                        }
                         if hovered {
-                            painter.rect_filled(
-                                model_rect,
-                                r_card,
-                                widgets::with_alpha(p.accent, 22),
-                            );
                             hovered_tooltip_info = Some((tile_rect, entry_idx));
                         }
 
@@ -1758,7 +3260,7 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
                                     ),
                                     Vec2::new(badge_w, 15.0),
                                 );
-                                painter.rect_filled(badge_rect, CornerRadius::same(3), badge_bg);
+                                painter.rect_filled(badge_rect, CornerRadius::ZERO, badge_bg);
                                 painter.text(
                                     badge_rect.center(),
                                     Align2::CENTER_CENTER,
@@ -1779,9 +3281,9 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
                                 Align2::LEFT_CENTER,
                                 elided.as_ref(),
                                 title_font.clone(),
-                                if hovered { p.selection_text } else { p.text_primary },
+                                if highlighted { p.selection_text } else { p.text_primary },
                             );
-                        } else if hovered {
+                        } else if highlighted {
                             // Micro-grid hover overlay pill at bottom of the hovered tile only.
                             let entry = &state.grid.entries[entry_idx];
                             let pill_h = 16.0f32.min(tile_rect.height() * 0.4);
@@ -1804,7 +3306,7 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
                         painter.rect_stroke(
                             tile_rect,
                             r_card,
-                            if hovered { hover_border_stroke } else { idle_border_stroke },
+                            if highlighted { hover_border_stroke } else { idle_border_stroke },
                             StrokeKind::Inside,
                         );
 
@@ -1844,43 +3346,354 @@ fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mu
                     }
                 }
 
-                // Tooltip ONLY for the single hovered tile (0 overhead for all other tiles).
-                if let Some((h_rect, entry_idx)) = hovered_tooltip_info {
-                    let entry = &state.grid.entries[entry_idx];
-                    let err_msg = match state.grid.slot_state(entry_idx) {
-                        Some(GridSlot::Failed(err)) => Some(err.as_str()),
-                        _ => None,
-                    };
-                    let tip_text = match err_msg {
-                        Some(err) => format!(
-                            "{} [{}]\n{}\n{}: {err}",
-                            entry.display_name,
-                            entry.kind.badge(),
-                            entry.rel_dir,
-                            s.grid_tile_failed
-                        ),
-                        None if entry.rel_dir.is_empty() => format!(
-                            "{} [{}]\n{}",
-                            entry.display_name,
-                            entry.kind.badge(),
-                            s.grid_click_open_tip
-                        ),
-                        None => format!(
-                            "{} [{}]\n{}\n{}",
-                            entry.display_name,
-                            entry.kind.badge(),
-                            entry.rel_dir,
-                            s.grid_click_open_tip
-                        ),
-                    };
-                    let tip_id = Id::new(("grid_hover_tip", state.grid.scan_gen, entry_idx));
-                    egui::show_tooltip_at_pointer(ctx, ui.layer_id(), tip_id, |ui| {
-                        ui.label(tip_text);
-                    });
-                    let _ = h_rect;
+                // Defer frosted-glass hover info card outside the grid scroll area on `Order::Tooltip`.
+                if let (Some((_h_rect, entry_idx)), Some(hp)) = (hovered_tooltip_info, hover_pt) {
+                    hovered_card_target = Some((entry_idx, hp));
                 }
 
                 state.grid.rebuild_visibility_sets();
             });
         });
+
+    if let Some((entry_idx, cursor)) = hovered_card_target {
+        draw_grid_hover_card(ctx, state, entry_idx, cursor, dock_rect);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::{ModelEntry, ModelFileKind};
+
+    #[test]
+    fn texture_dimension_formatting_collapses_uniform_pages() {
+        assert_eq!(format_texture_dimensions(&[]), "");
+        assert_eq!(format_texture_dimensions(&[(2048, 2048)]), "2048×2048");
+        assert_eq!(
+            format_texture_dimensions(&[(2048, 2048), (2048, 2048)]),
+            "2× 2048×2048"
+        );
+        assert_eq!(
+            format_texture_dimensions(&[(2048, 2048), (1024, 1024)]),
+            "2048×2048, 1024×1024"
+        );
+        assert_eq!(
+            format_texture_dimensions(&[(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)]),
+            "1×1, 2×2, 3×3, 4×4, +1"
+        );
+    }
+
+    #[test]
+    fn context_menu_pos_clamps_inside_viewport() {
+        let screen = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(800.0, 600.0));
+        let p = clamp_menu_pos([790.0, 580.0], Vec2::new(220.0, 200.0), screen);
+        assert!(p.x <= 800.0 - 220.0 - 5.9);
+        assert!(p.y <= 600.0 - 200.0 - 5.9);
+        let p2 = clamp_menu_pos([-50.0, -20.0], Vec2::new(220.0, 200.0), screen);
+        assert!(p2.x >= 6.0 && p2.y >= 6.0);
+    }
+
+    #[test]
+    fn headless_inspector_and_context_menus_render_without_panic() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, true);
+
+        let mut state = PlayerState::default();
+        state.backend_label = "Direct3D 12 · NVIDIA GeForce RTX 5080".into();
+        state.available_gpus = vec![
+            GpuAdapterOption {
+                luid: 0x1001,
+                name: "NVIDIA GeForce RTX 5080".into(),
+                vram_mb: 16384,
+                is_software: false,
+            },
+            GpuAdapterOption {
+                luid: 0x2002,
+                name: "Intel(R) Graphics".into(),
+                vram_mb: 128,
+                is_software: false,
+            },
+        ];
+        assert_eq!(
+            format_gpu_option_label(&state.available_gpus[0]),
+            "NVIDIA GeForce RTX 5080 (16.0 GB)"
+        );
+        assert_eq!(
+            format_gpu_option_label(&state.available_gpus[1]),
+            "Intel(R) Graphics (128 MB)"
+        );
+        state.inspected_file_info = Some(ModelFileInfoSnapshot {
+            file_name: "haru.model3.json".into(),
+            file_path: PathBuf::from("C:/models/haru/haru.model3.json"),
+            folder_path: PathBuf::from("C:/models/haru"),
+            format_label: "moc3 v4".into(),
+            file_size_bytes: 14_320,
+            modified_unix_secs: 1_798_212_573,
+            folder_file_count: 18,
+            folder_total_bytes: 12_500_000,
+            canvas_size: Some((2048.0, 2048.0)),
+            texture_count: 2,
+            texture_dimensions: vec![(2048, 2048), (2048, 2048)],
+            mesh_count: 128,
+            param_count: 42,
+            clip_count: 8,
+            expression_count: 6,
+            hit_area_count: 2,
+            moc_version: 4,
+            gpu_vram_bytes: 44_739_242,
+        });
+
+        // Render all 4 inspector tabs in both dark & light themes.
+        for dark in [true, false] {
+            state.dark_theme = dark;
+            for tab in [
+                DrawerTab::Info,
+                DrawerTab::Parameters,
+                DrawerTab::Motion,
+                DrawerTab::Settings,
+            ] {
+                state.drawer_tab = tab;
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    let _ = build_inspector_ui(ctx, &mut state);
+                });
+            }
+        }
+
+        // Single view + right-click context menu.
+        state.view_mode = ViewMode::Single;
+        state.current_model_path = Some(PathBuf::from("C:/models/haru/haru.model3.json"));
+        state.single_context_menu_pos = Some([200.0, 180.0]);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = build_ui(ctx, &mut state);
+        });
+
+        // Grid view + right-click context menu on a tile.
+        state.view_mode = ViewMode::Grid;
+        state.grid.entries.push(ModelEntry {
+            path: PathBuf::from("C:/models/haru/haru.model3.json"),
+            display_name: "haru".into(),
+            rel_dir: "haru".into(),
+            top_folder: "haru".into(),
+            kind: ModelFileKind::Model3Json,
+            file_size: 14_320,
+            modified_secs: 1_798_212_573,
+        });
+        state.grid.refresh_filter(true);
+        state.grid_context_menu = Some((0, [150.0, 150.0]));
+        for desc in [false, true] {
+            state.grid.sort_desc = desc;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let _ = build_ui(ctx, &mut state);
+            });
+        }
+    }
+
+    #[test]
+    fn grid_overlay_blocking_prevents_dock_and_top_bar_click_through() {
+        let grid_layer = egui::LayerId::new(Order::Middle, Id::new("grid_scroll_viewport"));
+        let dock_layer = egui::LayerId::new(Order::Foreground, Id::new("unified_bottom_dock"));
+        let dock_rect = Rect::from_min_max(Pos2::new(180.0, 560.0), Pos2::new(620.0, 600.0));
+        let top_bar_rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(800.0, 34.0));
+
+        // Pointer over dock rect -> blocked even if layer info is missing.
+        assert!(is_grid_pointer_blocked(
+            Some(Pos2::new(300.0, 580.0)),
+            Some(dock_rect),
+            Some(top_bar_rect),
+            Some(grid_layer),
+            grid_layer,
+            false,
+            false,
+        ));
+        // Pointer over top bar -> blocked.
+        assert!(is_grid_pointer_blocked(
+            Some(Pos2::new(100.0, 16.0)),
+            Some(dock_rect),
+            Some(top_bar_rect),
+            Some(grid_layer),
+            grid_layer,
+            false,
+            false,
+        ));
+        // Pointer over another foreground layer -> blocked.
+        assert!(is_grid_pointer_blocked(
+            Some(Pos2::new(250.0, 300.0)),
+            Some(dock_rect),
+            Some(top_bar_rect),
+            Some(dock_layer),
+            grid_layer,
+            false,
+            false,
+        ));
+        // Open context menu or popup -> blocked.
+        assert!(is_grid_pointer_blocked(
+            Some(Pos2::new(250.0, 300.0)),
+            Some(dock_rect),
+            Some(top_bar_rect),
+            Some(grid_layer),
+            grid_layer,
+            true,
+            false,
+        ));
+        assert!(is_grid_pointer_blocked(
+            Some(Pos2::new(250.0, 300.0)),
+            Some(dock_rect),
+            Some(top_bar_rect),
+            Some(grid_layer),
+            grid_layer,
+            false,
+            true,
+        ));
+        // Bare grid tile -> allowed.
+        assert!(!is_grid_pointer_blocked(
+            Some(Pos2::new(250.0, 300.0)),
+            Some(dock_rect),
+            Some(top_bar_rect),
+            Some(grid_layer),
+            grid_layer,
+            false,
+            false,
+        ));
+
+        // Hover card clamps strictly above bottom dock.
+        let screen = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(800.0, 600.0));
+        let card_sz = Vec2::new(286.0, 96.0);
+        let bottom_limit = dock_rect.top() - 8.0;
+        let pos = compute_hover_card_pos(
+            Pos2::new(760.0, 540.0),
+            card_sz,
+            screen,
+            GRID_TOP_BAR_HEIGHT + 6.0,
+            bottom_limit,
+        );
+        assert!(pos.y + card_sz.y <= bottom_limit + 0.01);
+        assert!(pos.x + card_sz.x <= screen.right() - 7.9);
+        assert!(pos.x >= 8.0 && pos.y >= GRID_TOP_BAR_HEIGHT + 6.0);
+    }
+
+    #[test]
+    fn headless_click_on_bottom_dock_never_triggers_underlying_grid_tile() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, true);
+
+        let mut state = PlayerState::default();
+        state.view_mode = ViewMode::Grid;
+        for i in 0..32 {
+            state.grid.entries.push(ModelEntry {
+                path: PathBuf::from(format!("C:/models/m{i}/m{i}.model3.json")),
+                display_name: format!("model{i}"),
+                rel_dir: format!("creator/pack/model{i}"),
+                top_folder: "creator".into(),
+                kind: ModelFileKind::Model3Json,
+                file_size: 42_000,
+                modified_secs: 1_798_212_573,
+            });
+        }
+        state.grid.refresh_filter(true);
+
+        let screen = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(900.0, 600.0));
+        let make_input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+
+        // Frames 1..=2: lay out dock & grid so anchored CENTER_BOTTOM dock rect stabilizes.
+        for _ in 0..2 {
+            let _ = ctx.run(make_input(Vec::new()), |ctx| {
+                let _ = build_ui(ctx, &mut state);
+            });
+        }
+        let dock_rect = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new("unified_bottom_dock_rect")))
+            .expect("dock rect recorded");
+        assert!(dock_rect.height() > 20.0);
+        assert!(
+            (dock_rect.center().x - screen.center().x).abs() < 2.0,
+            "dock should be horizontally centered: {dock_rect:?}"
+        );
+
+        // Frame 2 + 3: left-click dead-center on the bottom dock (over grid tiles underneath).
+        let click_pt = dock_rect.center();
+        let _ = ctx.run(
+            make_input(vec![
+                egui::Event::PointerMoved(click_pt),
+                egui::Event::PointerButton {
+                    pos: click_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |ctx| {
+                let actions = build_ui(ctx, &mut state);
+                assert!(actions.open_in_new_window.is_none());
+            },
+        );
+        let _ = ctx.run(
+            make_input(vec![
+                egui::Event::PointerMoved(click_pt),
+                egui::Event::PointerButton {
+                    pos: click_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |ctx| {
+                let actions = build_ui(ctx, &mut state);
+                assert!(
+                    actions.open_in_new_window.is_none(),
+                    "click on bottom dock must never leak into underlying grid tile"
+                );
+            },
+        );
+
+        // Frame 4 + 5: click the rightmost button on the bottom dock (Inspector toggle) and
+        // confirm the dock button still responds while underlying grid tiles remain untouched.
+        let panel_btn_pt = Pos2::new(dock_rect.right() - 16.0, dock_rect.center().y);
+        assert!(!state.drawer_open);
+        let _ = ctx.run(
+            make_input(vec![
+                egui::Event::PointerMoved(panel_btn_pt),
+                egui::Event::PointerButton {
+                    pos: panel_btn_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |ctx| {
+                let actions = build_ui(ctx, &mut state);
+                assert!(actions.open_in_new_window.is_none());
+            },
+        );
+        let _ = ctx.run(
+            make_input(vec![
+                egui::Event::PointerMoved(panel_btn_pt),
+                egui::Event::PointerButton {
+                    pos: panel_btn_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |ctx| {
+                let actions = build_ui(ctx, &mut state);
+                assert!(actions.open_in_new_window.is_none());
+            },
+        );
+        assert!(
+            state.drawer_open,
+            "clicking dock inspector button must still toggle drawer_open"
+        );
+
+        // Frame 6: hover an uncovered tile and verify frosted hover card renders cleanly.
+        let _ = ctx.run(
+            make_input(vec![egui::Event::PointerMoved(Pos2::new(120.0, 120.0))]),
+            |ctx| {
+                let _ = build_ui(ctx, &mut state);
+            },
+        );
+    }
 }

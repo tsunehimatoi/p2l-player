@@ -23,6 +23,15 @@ pub enum Icon {
     Moon,
     Close,
     Chevron(f32), // 0.0 = right, 1.0 = down
+    Info,
+    Copy,
+    ExternalFolder,
+    Reload,
+    Eye,
+    Filter,
+    SortAsc,
+    SortDesc,
+    NewWindow,
 }
 
 /// Paints `icon` centered inside `rect` using the 18-unit virtual grid.
@@ -212,6 +221,129 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, tint: Color32) {
             };
             painter.add(Shape::line(
                 vec![rot(-2.0, -3.8), rot(2.4, 0.0), rot(-2.0, 3.8)],
+                stroke,
+            ));
+        }
+        Icon::Info => {
+            painter.circle_stroke(pt(9.0, 9.0), 6.2 * s, stroke);
+            painter.circle_filled(pt(9.0, 5.8), 1.05 * s, tint);
+            painter.line_segment([pt(9.0, 8.2), pt(9.0, 12.6)], stroke);
+        }
+        Icon::Copy => {
+            let r = CornerRadius::same((1.4 * s).round().max(1.0) as u8);
+            // Back rectangle (top-left L-frame so it doesn't bleed inside front rect)
+            painter.add(Shape::line(
+                vec![
+                    pt(5.8, 12.4),
+                    pt(3.6, 12.4),
+                    pt(3.6, 3.6),
+                    pt(11.6, 3.6),
+                    pt(11.6, 5.8),
+                ],
+                fine,
+            ));
+            let front = Rect::from_min_max(pt(6.2, 6.2), pt(14.4, 14.4));
+            painter.rect_stroke(front, r, stroke, egui::StrokeKind::Inside);
+        }
+        Icon::ExternalFolder => {
+            // Compact open box + diagonal up-right arrow
+            painter.add(Shape::line(
+                vec![
+                    pt(9.4, 4.2),
+                    pt(3.8, 4.2),
+                    pt(3.8, 14.2),
+                    pt(13.8, 14.2),
+                    pt(13.8, 8.6),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pt(8.6, 9.4), pt(14.6, 3.4)], stroke);
+            painter.add(Shape::line(
+                vec![pt(10.6, 3.4), pt(14.6, 3.4), pt(14.6, 7.4)],
+                stroke,
+            ));
+        }
+        Icon::Reload => {
+            // Clockwise 265-degree arc + arrowhead at top-right
+            let center = pt(9.0, 9.0);
+            let rad = 5.4 * s;
+            let segs = 18;
+            let mut pts = Vec::with_capacity(segs + 1);
+            let start = -40.0f32.to_radians();
+            let sweep = -265.0f32.to_radians();
+            for i in 0..=segs {
+                let a = start + sweep * (i as f32 / segs as f32);
+                pts.push(Pos2::new(center.x + a.cos() * rad, center.y + a.sin() * rad));
+            }
+            painter.add(Shape::line(pts, stroke));
+            let tip = Pos2::new(center.x + start.cos() * rad, center.y + start.sin() * rad);
+            painter.line_segment([tip, Pos2::new(tip.x - 3.3 * s, tip.y - 0.6 * s)], stroke);
+            painter.line_segment([tip, Pos2::new(tip.x - 0.5 * s, tip.y - 3.4 * s)], stroke);
+        }
+        Icon::Eye => {
+            let segs = 12;
+            let mut top = Vec::with_capacity(segs + 1);
+            let mut bot = Vec::with_capacity(segs + 1);
+            for i in 0..=segs {
+                let t = i as f32 / segs as f32;
+                let x = 2.4 + 13.2 * t;
+                let arch = (t * std::f32::consts::PI).sin() * 4.4;
+                top.push(pt(x, 9.0 - arch));
+                bot.push(pt(x, 9.0 + arch));
+            }
+            painter.add(Shape::line(top, stroke));
+            painter.add(Shape::line(bot, stroke));
+            painter.circle_filled(pt(9.0, 9.0), 2.0 * s, tint);
+        }
+        Icon::Filter => {
+            let funnel = vec![
+                pt(2.8, 3.8),
+                pt(15.2, 3.8),
+                pt(10.6, 9.2),
+                pt(10.6, 14.4),
+                pt(7.4, 13.0),
+                pt(7.4, 9.2),
+            ];
+            painter.add(Shape::closed_line(funnel, stroke));
+        }
+        Icon::SortAsc => {
+            // 3 progressive-width bars (short -> long top to bottom) + crisp upward arrow
+            painter.line_segment([pt(2.6, 4.8), pt(6.6, 4.8)], stroke);
+            painter.line_segment([pt(2.6, 9.0), pt(8.4, 9.0)], stroke);
+            painter.line_segment([pt(2.6, 13.2), pt(10.2, 13.2)], stroke);
+            painter.line_segment([pt(13.6, 3.8), pt(13.6, 14.2)], stroke);
+            painter.add(Shape::line(
+                vec![pt(11.1, 6.4), pt(13.6, 3.8), pt(16.1, 6.4)],
+                stroke,
+            ));
+        }
+        Icon::SortDesc => {
+            // 3 progressive-width bars (long -> short top to bottom) + crisp downward arrow
+            painter.line_segment([pt(2.6, 4.8), pt(10.2, 4.8)], stroke);
+            painter.line_segment([pt(2.6, 9.0), pt(8.4, 9.0)], stroke);
+            painter.line_segment([pt(2.6, 13.2), pt(6.6, 13.2)], stroke);
+            painter.line_segment([pt(13.6, 3.8), pt(13.6, 14.2)], stroke);
+            painter.add(Shape::line(
+                vec![pt(11.1, 11.6), pt(13.6, 14.2), pt(16.1, 11.6)],
+                stroke,
+            ));
+        }
+        Icon::NewWindow => {
+            // Window frame with subtle header bar + crisp up-right launch arrow
+            painter.add(Shape::line(
+                vec![
+                    pt(9.2, 3.8),
+                    pt(3.4, 3.8),
+                    pt(3.4, 14.4),
+                    pt(14.4, 14.4),
+                    pt(14.4, 8.8),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pt(3.4, 6.8), pt(8.8, 6.8)], fine);
+            painter.line_segment([pt(8.8, 9.2), pt(14.8, 3.2)], stroke);
+            painter.add(Shape::line(
+                vec![pt(10.8, 3.2), pt(14.8, 3.2), pt(14.8, 7.2)],
                 stroke,
             ));
         }

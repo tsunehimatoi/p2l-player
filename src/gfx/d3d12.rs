@@ -1,4 +1,7 @@
-use super::{compute_clipped_blit, egui_image_to_rgba_premul, RenderFrameParams, RigTextureSetId};
+use super::{
+    compute_clipped_blit, egui_image_to_rgba_premul, inspector_clear_color, GpuAdapterInfo,
+    InspectorFrameParams, RenderFrameParams, RigTextureSetId,
+};
 use crate::player::BackgroundMode;
 use crate::textures::DecodedPage;
 use p2l_runtime::ffi;
@@ -23,7 +26,9 @@ use windows_core::{Interface, PCSTR};
 use winit::window::Window;
 
 const FRAME_COUNT: usize = 3;
+const INSPECTOR_FRAME_COUNT: usize = 3;
 const MAX_SRV_SLOTS: u32 = 1024;
+const INSPECTOR_SRV_SLOTS: u32 = 64;
 const MAX_CACHED_TILE_TARGETS: usize = 220;
 const HARD_MAX_TILE_TARGETS: usize = 240;
 const MAX_TILE_GPU_DRAWS_PER_FRAME: usize = 3;
@@ -122,12 +127,17 @@ pub struct D3d12Core {
 unsafe impl Send for D3d12Core {}
 
 impl D3d12Core {
+    #[allow(dead_code)]
     pub fn new() -> Result<Self, String> {
+        Self::new_with_gpu(None)
+    }
+
+    pub fn new_with_gpu(preferred_gpu_luid: Option<u64>) -> Result<Self, String> {
         let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
             .map_err(|e| format!("CreateDXGIFactory2 failed: {e}"))?;
 
         let t_dev = std::time::Instant::now();
-        let (device, adapter_label) = create_device(&factory)?;
+        let (device, adapter_label) = create_device(&factory, preferred_gpu_luid)?;
         crate::prof::span_ms("d3d12:create_device", t_dev);
 
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
@@ -246,7 +256,487 @@ impl D3d12Core {
     }
 }
 
+struct D3d12InspectorSurface {
+    swap_chain: IDXGISwapChain3,
+    rtv_heap: ID3D12DescriptorHeap,
+    rtv_stride: u32,
+    backbuffers: [Option<ID3D12Resource>; INSPECTOR_FRAME_COUNT],
+
+    srv_heap: ID3D12DescriptorHeap,
+    srv_stride: u32,
+    next_srv_slot: u32,
+    free_srv_slots: Vec<u32>,
+
+    cmd_list: ID3D12GraphicsCommandList,
+    frames: [FrameCtx; INSPECTOR_FRAME_COUNT],
+    fence: ID3D12Fence,
+    fence_event: HANDLE,
+    fence_counter: u64,
+
+    egui_textures: HashMap<egui::TextureId, EguiTex>,
+    width: u32,
+    height: u32,
+}
+
+impl D3d12InspectorSurface {
+    fn new(
+        factory: &IDXGIFactory4,
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        window: &Window,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let hwnd = extract_hwnd(window)?;
+        let w = width.max(1);
+        let h = height.max(1);
+
+        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: INSPECTOR_FRAME_COUNT as u32,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            Flags: 0,
+        };
+        let sc1: IDXGISwapChain1 = unsafe {
+            factory.CreateSwapChainForHwnd(queue, hwnd, &sc_desc, None, None)
+        }
+        .map_err(|e| format!("Inspector CreateSwapChainForHwnd failed: {e}"))?;
+        let _ = unsafe { factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) };
+        let swap_chain: IDXGISwapChain3 = sc1
+            .cast()
+            .map_err(|e| format!("Inspector IDXGISwapChain3 cast failed: {e}"))?;
+
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: INSPECTOR_FRAME_COUNT as u32,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .map_err(|e| format!("Inspector Create RTV heap failed: {e}"))?;
+        let rtv_stride =
+            unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) };
+
+        let srv_heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: INSPECTOR_SRV_SLOTS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .map_err(|e| format!("Inspector Create SRV heap failed: {e}"))?;
+        let srv_stride = unsafe {
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        };
+
+        let mut backbuffers: [Option<ID3D12Resource>; INSPECTOR_FRAME_COUNT] = [None, None, None];
+        create_backbuffer_rtvs(device, &swap_chain, &rtv_heap, rtv_stride, &mut backbuffers)?;
+
+        let frame0 = create_frame_ctx_with_cap(device, 64 * 1024)?;
+        let frame1 = create_frame_ctx_with_cap(device, 64 * 1024)?;
+        let frame2 = create_frame_ctx_with_cap(device, 64 * 1024)?;
+        let cmd_list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &frame0.allocator, None)
+        }
+        .map_err(|e| format!("Inspector CreateCommandList failed: {e}"))?;
+        unsafe { cmd_list.Close() }
+            .map_err(|e| format!("Inspector Close cmd_list failed: {e}"))?;
+
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+            .map_err(|e| format!("Inspector CreateFence failed: {e}"))?;
+        let fence_event = unsafe { CreateEventW(None, false, false, None) }
+            .map_err(|e| format!("Inspector CreateEventW failed: {e}"))?;
+
+        Ok(Self {
+            swap_chain,
+            rtv_heap,
+            rtv_stride,
+            backbuffers,
+            srv_heap,
+            srv_stride,
+            next_srv_slot: 0,
+            free_srv_slots: Vec::new(),
+            cmd_list,
+            frames: [frame0, frame1, frame2],
+            fence,
+            fence_event,
+            fence_counter: 0,
+            egui_textures: HashMap::new(),
+            width: w,
+            height: h,
+        })
+    }
+
+    fn wait_gpu_idle(&mut self, queue: &ID3D12CommandQueue) {
+        self.fence_counter += 1;
+        let val = self.fence_counter;
+        unsafe {
+            let _ = queue.Signal(&self.fence, val);
+            if self.fence.GetCompletedValue() < val {
+                let _ = self.fence.SetEventOnCompletion(val, self.fence_event);
+                WaitForSingleObject(self.fence_event, INFINITE);
+            }
+        }
+    }
+
+    fn wait_fence(&self, val: u64) {
+        if val == 0 {
+            return;
+        }
+        unsafe {
+            if self.fence.GetCompletedValue() < val {
+                let _ = self.fence.SetEventOnCompletion(val, self.fence_event);
+                WaitForSingleObject(self.fence_event, INFINITE);
+            }
+        }
+    }
+
+    fn alloc_srv_slot(&mut self) -> Result<u32, String> {
+        if let Some(slot) = self.free_srv_slots.pop() {
+            return Ok(slot);
+        }
+        if self.next_srv_slot >= INSPECTOR_SRV_SLOTS {
+            return Err("Inspector SRV descriptor heap exhausted".to_string());
+        }
+        let slot = self.next_srv_slot;
+        self.next_srv_slot += 1;
+        Ok(slot)
+    }
+
+    fn srv_cpu_handle(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let mut h = unsafe { self.srv_heap.GetCPUDescriptorHandleForHeapStart() };
+        h.ptr += (slot * self.srv_stride) as usize;
+        h
+    }
+
+    fn srv_gpu_handle(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        let mut h = unsafe { self.srv_heap.GetGPUDescriptorHandleForHeapStart() };
+        h.ptr += (slot * self.srv_stride) as u64;
+        h
+    }
+
+    fn rtv_handle(&self, index: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let mut h = unsafe { self.rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        h.ptr += (index as u32 * self.rtv_stride) as usize;
+        h
+    }
+
+    fn resize(&mut self, device: &ID3D12Device, queue: &ID3D12CommandQueue, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if width == self.width && height == self.height {
+            return;
+        }
+        self.wait_gpu_idle(queue);
+        for bb in &mut self.backbuffers {
+            *bb = None;
+        }
+        let ok = unsafe {
+            self.swap_chain.ResizeBuffers(
+                INSPECTOR_FRAME_COUNT as u32,
+                width,
+                height,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+        };
+        if ok.is_ok() {
+            let _ = create_backbuffer_rtvs(
+                device,
+                &self.swap_chain,
+                &self.rtv_heap,
+                self.rtv_stride,
+                &mut self.backbuffers,
+            );
+            self.width = width;
+            self.height = height;
+        }
+    }
+
+    fn upload_egui_textures(
+        &mut self,
+        device: &ID3D12Device,
+        frame_idx: usize,
+        delta: &egui::TexturesDelta,
+    ) -> Result<(), String> {
+        for (id, img_delta) in &delta.set {
+            let (pw, ph, rgba) = egui_image_to_rgba_premul(&img_delta.image);
+            if pw == 0 || ph == 0 {
+                continue;
+            }
+            if let Some([ox, oy]) = img_delta.pos {
+                if let Some(existing) = self.egui_textures.get_mut(id) {
+                    let ox = ox as u32;
+                    let oy = oy as u32;
+                    for row in 0..ph {
+                        let dst_y = oy + row;
+                        if dst_y >= existing.height {
+                            break;
+                        }
+                        let copy_w = pw.min(existing.width.saturating_sub(ox)) as usize;
+                        let src_off = (row * pw) as usize * 4;
+                        let dst_off = (dst_y * existing.width + ox) as usize * 4;
+                        existing.cpu_rgba[dst_off..dst_off + copy_w * 4]
+                            .copy_from_slice(&rgba[src_off..src_off + copy_w * 4]);
+                    }
+                    let res = existing.resource.clone();
+                    let tw = existing.width;
+                    let th = existing.height;
+                    let full_pixels = existing.cpu_rgba.clone();
+                    record_texture_upload(
+                        device,
+                        &self.cmd_list,
+                        &mut self.frames[frame_idx],
+                        &res,
+                        tw,
+                        th,
+                        &full_pixels,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    )?;
+                    continue;
+                }
+            }
+
+            let slot = if let Some(old) = self.egui_textures.remove(id) {
+                self.frames[frame_idx].retired.push(old.resource);
+                old.srv_slot
+            } else {
+                self.alloc_srv_slot()?
+            };
+
+            let res = create_default_tex2d(device, pw, ph, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+            create_srv_for_tex(device, &res, self.srv_cpu_handle(slot));
+            record_texture_upload(
+                device,
+                &self.cmd_list,
+                &mut self.frames[frame_idx],
+                &res,
+                pw,
+                ph,
+                &rgba,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )?;
+
+            self.egui_textures.insert(
+                *id,
+                EguiTex {
+                    resource: res,
+                    width: pw,
+                    height: ph,
+                    srv_slot: slot,
+                    cpu_rgba: rgba,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn render(
+        &mut self,
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        root_sig: &ID3D12RootSignature,
+        pso_ui: &ID3D12PipelineState,
+        params: InspectorFrameParams<'_>,
+    ) -> Result<(), String> {
+        if params.width == 0 || params.height == 0 {
+            return Ok(());
+        }
+        if params.width != self.width || params.height != self.height {
+            self.resize(device, queue, params.width, params.height);
+        }
+
+        let bb_idx = unsafe { self.swap_chain.GetCurrentBackBufferIndex() } as usize;
+        let frame_val = self.frames[bb_idx].fence_value;
+        self.wait_fence(frame_val);
+        self.frames[bb_idx].reset_upload();
+
+        unsafe {
+            self.frames[bb_idx]
+                .allocator
+                .Reset()
+                .map_err(|e| format!("Inspector CommandAllocator Reset failed: {e}"))?;
+            self.cmd_list
+                .Reset(&self.frames[bb_idx].allocator, None)
+                .map_err(|e| format!("Inspector CommandList Reset failed: {e}"))?;
+        }
+
+        self.upload_egui_textures(device, bb_idx, params.egui_textures_delta)?;
+
+        let backbuffer = self.backbuffers[bb_idx]
+            .as_ref()
+            .ok_or_else(|| "Missing inspector swapchain backbuffer".to_string())?
+            .clone();
+
+        transition_barrier(
+            &self.cmd_list,
+            &backbuffer,
+            D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        );
+
+        let rtv = self.rtv_handle(bb_idx);
+        let clear = inspector_clear_color(params.dark_theme);
+        let vp = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: self.width as f32,
+            Height: self.height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let full_sc = RECT {
+            left: 0,
+            top: 0,
+            right: self.width as i32,
+            bottom: self.height as i32,
+        };
+
+        unsafe {
+            self.cmd_list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            self.cmd_list.ClearRenderTargetView(rtv, &clear, None);
+            self.cmd_list.RSSetViewports(&[vp]);
+            self.cmd_list.RSSetScissorRects(&[full_sc]);
+            self.cmd_list.SetGraphicsRootSignature(root_sig);
+            self.cmd_list.SetDescriptorHeaps(&[Some(self.srv_heap.clone())]);
+            self.cmd_list
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        }
+
+        if !params.egui_primitives.is_empty() {
+            let screen_w_pts = self.width as f32 / params.pixels_per_point.max(0.5);
+            let screen_h_pts = self.height as f32 / params.pixels_per_point.max(0.5);
+            let ui_constants = [screen_w_pts, screen_h_pts, 0.0f32, 0.0f32];
+
+            unsafe {
+                self.cmd_list.SetPipelineState(pso_ui);
+                self.cmd_list.SetGraphicsRoot32BitConstants(
+                    0,
+                    4,
+                    ui_constants.as_ptr() as *const _,
+                    0,
+                );
+            }
+
+            for prim in params.egui_primitives {
+                let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive else {
+                    continue;
+                };
+                if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+                    continue;
+                }
+                let Some(tex) = self.egui_textures.get(&mesh.texture_id) else {
+                    continue;
+                };
+
+                let min_x = (prim.clip_rect.min.x * params.pixels_per_point).floor() as i32;
+                let min_y = (prim.clip_rect.min.y * params.pixels_per_point).floor() as i32;
+                let max_x = (prim.clip_rect.max.x * params.pixels_per_point).ceil() as i32;
+                let max_y = (prim.clip_rect.max.y * params.pixels_per_point).ceil() as i32;
+                let sc = RECT {
+                    left: min_x.clamp(0, self.width as i32),
+                    top: min_y.clamp(0, self.height as i32),
+                    right: max_x.clamp(0, self.width as i32),
+                    bottom: max_y.clamp(0, self.height as i32),
+                };
+                if sc.right <= sc.left || sc.bottom <= sc.top {
+                    continue;
+                }
+
+                let vb_bytes = mesh.vertices.len() * size_of::<UiVertex>();
+                let ib_bytes = mesh.indices.len() * size_of::<u32>();
+                let (_, vb_cpu, vb_gpu) =
+                    self.frames[bb_idx].alloc_upload(device, vb_bytes, 16)?;
+                let (_, ib_cpu, ib_gpu) =
+                    self.frames[bb_idx].alloc_upload(device, ib_bytes, 16)?;
+
+                unsafe {
+                    let vdst = vb_cpu as *mut UiVertex;
+                    for (i, v) in mesh.vertices.iter().enumerate() {
+                        vdst.add(i).write(UiVertex {
+                            pos: [v.pos.x, v.pos.y],
+                            uv: [v.uv.x, v.uv.y],
+                            color: v.color.to_array(),
+                        });
+                    }
+                    ptr::copy_nonoverlapping(
+                        mesh.indices.as_ptr() as *const u8,
+                        ib_cpu,
+                        ib_bytes,
+                    );
+                }
+
+                let vbv = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: vb_gpu,
+                    SizeInBytes: vb_bytes as u32,
+                    StrideInBytes: size_of::<UiVertex>() as u32,
+                };
+                let ibv = D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: ib_gpu,
+                    SizeInBytes: ib_bytes as u32,
+                    Format: DXGI_FORMAT_R32_UINT,
+                };
+                let srv_gpu = self.srv_gpu_handle(tex.srv_slot);
+                unsafe {
+                    self.cmd_list.RSSetScissorRects(&[sc]);
+                    self.cmd_list.SetGraphicsRootDescriptorTable(1, srv_gpu);
+                    self.cmd_list.IASetVertexBuffers(0, Some(&[vbv]));
+                    self.cmd_list.IASetIndexBuffer(Some(&ibv));
+                    self.cmd_list
+                        .DrawIndexedInstanced(mesh.indices.len() as u32, 1, 0, 0, 0);
+                }
+            }
+        }
+
+        transition_barrier(
+            &self.cmd_list,
+            &backbuffer,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PRESENT,
+        );
+        unsafe {
+            self.cmd_list
+                .Close()
+                .map_err(|e| format!("Inspector CommandList Close failed: {e}"))?;
+            let list: ID3D12CommandList = self.cmd_list.cast().map_err(|e| e.to_string())?;
+            queue.ExecuteCommandLists(&[Some(list)]);
+            let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
+            self.fence_counter += 1;
+            let fv = self.fence_counter;
+            let _ = queue.Signal(&self.fence, fv);
+            self.frames[bb_idx].fence_value = fv;
+        }
+
+        for id in &params.egui_textures_delta.free {
+            if let Some(old) = self.egui_textures.remove(id) {
+                self.free_srv_slots.push(old.srv_slot);
+                self.frames[bb_idx].retired.push(old.resource);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for D3d12InspectorSurface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.fence_event);
+        }
+    }
+}
+
 pub struct D3d12Renderer {
+    factory: IDXGIFactory4,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     swap_chain: IDXGISwapChain3,
@@ -292,58 +782,83 @@ pub struct D3d12Renderer {
     // egui texture atlas
     egui_textures: HashMap<egui::TextureId, EguiTex>,
 
+    // Optional lightweight secondary OS inspector window sharing device/queue/pso_ui.
+    inspector: Option<D3d12InspectorSurface>,
+
     width: u32,
     height: u32,
     adapter_label: String,
     first_present_done: bool,
+    fast_exit: bool,
 }
 
 impl D3d12Renderer {
     pub fn from_core(core: D3d12Core, window: &Window, width: u32, height: u32) -> Result<Self, String> {
         let t_sc = std::time::Instant::now();
-        let hwnd = extract_hwnd(window)?;
         let w = width.max(1);
         let h = height.max(1);
 
-        // DirectComposition swap chain for true per-pixel alpha transparency on Windows 10/11.
-        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: w,
-            Height: h,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            Stereo: false.into(),
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: FRAME_COUNT as u32,
-            Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-            Flags: 0,
+        let attach_res: Result<(IDXGISwapChain3, IDCompositionTarget, [Option<ID3D12Resource>; FRAME_COUNT]), String> = (|| {
+            let hwnd = extract_hwnd(window)?;
+
+            // DirectComposition swap chain for true per-pixel alpha transparency on Windows 10/11.
+            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w,
+                Height: h,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: FRAME_COUNT as u32,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            let sc1: IDXGISwapChain1 = unsafe { core.factory.CreateSwapChainForComposition(&core.queue, &sc_desc, None) }
+                .map_err(|e| format!("CreateSwapChainForComposition failed: {e}"))?;
+            let swap_chain: IDXGISwapChain3 = sc1
+                .cast()
+                .map_err(|e| format!("IDXGISwapChain3 cast failed: {e}"))?;
+
+            let dcomp_target = unsafe { core.dcomp_device.CreateTargetForHwnd(hwnd, true) }
+                .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
+            unsafe {
+                core.dcomp_visual
+                    .SetContent(&swap_chain)
+                    .map_err(|e| format!("SetContent failed: {e}"))?;
+                dcomp_target
+                    .SetRoot(&core.dcomp_visual)
+                    .map_err(|e| format!("SetRoot failed: {e}"))?;
+                core.dcomp_device
+                    .Commit()
+                    .map_err(|e| format!("DComp Commit failed: {e}"))?;
+            }
+
+            let mut backbuffers: [Option<ID3D12Resource>; FRAME_COUNT] = [None, None, None];
+            create_backbuffer_rtvs(&core.device, &swap_chain, &core.rtv_heap, core.rtv_stride, &mut backbuffers)?;
+            Ok((swap_chain, dcomp_target, backbuffers))
+        })();
+
+        let (swap_chain, dcomp_target, backbuffers) = match attach_res {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe {
+                    if !core.p2l_target.is_null() {
+                        ffi::p2l_gpu_target_destroy(core.p2l_gpu, core.p2l_target);
+                    }
+                    if !core.p2l_gpu.is_null() {
+                        ffi::p2l_gpu_destroy(core.p2l_gpu);
+                    }
+                    let _ = CloseHandle(core.fence_event);
+                }
+                return Err(e);
+            }
         };
-        let sc1: IDXGISwapChain1 = unsafe { core.factory.CreateSwapChainForComposition(&core.queue, &sc_desc, None) }
-            .map_err(|e| format!("CreateSwapChainForComposition failed: {e}"))?;
-        let swap_chain: IDXGISwapChain3 = sc1
-            .cast()
-            .map_err(|e| format!("IDXGISwapChain3 cast failed: {e}"))?;
-
-        let dcomp_target = unsafe { core.dcomp_device.CreateTargetForHwnd(hwnd, true) }
-            .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
-        unsafe {
-            core.dcomp_visual
-                .SetContent(&swap_chain)
-                .map_err(|e| format!("SetContent failed: {e}"))?;
-            dcomp_target
-                .SetRoot(&core.dcomp_visual)
-                .map_err(|e| format!("SetRoot failed: {e}"))?;
-            core.dcomp_device
-                .Commit()
-                .map_err(|e| format!("DComp Commit failed: {e}"))?;
-        }
-
-        let mut backbuffers: [Option<ID3D12Resource>; FRAME_COUNT] = [None, None, None];
-        create_backbuffer_rtvs(&core.device, &swap_chain, &core.rtv_heap, core.rtv_stride, &mut backbuffers)?;
         crate::prof::span_ms("d3d12:swapchain_attach", t_sc);
 
         Ok(Self {
+            factory: core.factory,
             device: core.device,
             queue: core.queue,
             swap_chain,
@@ -377,10 +892,12 @@ impl D3d12Renderer {
             barriers_to_srv: Vec::new(),
             barriers_to_common: Vec::new(),
             egui_textures: HashMap::new(),
+            inspector: None,
             width: w,
             height: h,
             adapter_label: core.adapter_label,
             first_present_done: false,
+            fast_exit: false,
         })
     }
 
@@ -599,23 +1116,7 @@ impl D3d12Renderer {
     }
 
     fn create_srv_for_resource(&self, resource: &ID3D12Resource, slot: u32) {
-        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV {
-                    MostDetailedMip: 0,
-                    MipLevels: 1,
-                    PlaneSlice: 0,
-                    ResourceMinLODClamp: 0.0,
-                },
-            },
-        };
-        unsafe {
-            self.device
-                .CreateShaderResourceView(resource, Some(&desc), self.srv_cpu_handle(slot));
-        }
+        create_srv_for_tex(&self.device, resource, self.srv_cpu_handle(slot));
     }
 
     fn upload_egui_textures(
@@ -1196,12 +1697,80 @@ impl D3d12Renderer {
 
         Ok(has_pending_tile_rerender)
     }
+
+    pub fn attach_inspector_window(
+        &mut self,
+        window: &Window,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        self.detach_inspector_window();
+        let surf = D3d12InspectorSurface::new(
+            &self.factory,
+            &self.device,
+            &self.queue,
+            window,
+            width,
+            height,
+        )?;
+        self.inspector = Some(surf);
+        Ok(())
+    }
+
+    pub fn has_inspector_window(&self) -> bool {
+        self.inspector.is_some()
+    }
+
+    pub fn resize_inspector(&mut self, width: u32, height: u32) {
+        if let Some(insp) = self.inspector.as_mut() {
+            insp.resize(&self.device, &self.queue, width, height);
+        }
+    }
+
+    pub fn render_inspector(&mut self, params: InspectorFrameParams<'_>) -> Result<(), String> {
+        let Some(insp) = self.inspector.as_mut() else {
+            return Ok(());
+        };
+        insp.render(&self.device, &self.queue, &self.root_sig, &self.pso_ui, params)
+    }
+
+    pub fn detach_inspector_window(&mut self) {
+        if let Some(mut insp) = self.inspector.take() {
+            if !self.fast_exit {
+                insp.wait_gpu_idle(&self.queue);
+            }
+            drop(insp);
+        }
+    }
+
+    pub fn prepare_fast_exit(&mut self) {
+        self.fast_exit = true;
+    }
 }
 
 impl Drop for D3d12Renderer {
     fn drop(&mut self) {
+        if self.fast_exit {
+            self.inspector = None;
+            self.p2l_target = ptr::null_mut();
+            self.p2l_gpu = ptr::null_mut();
+            unsafe {
+                let _ = CloseHandle(self.fence_event);
+            }
+            return;
+        }
+        self.detach_inspector_window();
         self.wait_gpu_idle();
-        self.release_grid_targets();
+        for (_, slot) in self.tile_cache.drain() {
+            if !slot.target.is_null() {
+                unsafe { ffi::p2l_gpu_target_destroy(self.p2l_gpu, slot.target) };
+            }
+        }
+        for slot in self.free_tile_pool.drain(..) {
+            if !slot.target.is_null() {
+                unsafe { ffi::p2l_gpu_target_destroy(self.p2l_gpu, slot.target) };
+            }
+        }
         for (_, tids) in self.texture_sets.drain() {
             for tid in tids {
                 if tid != 0 {
@@ -1223,6 +1792,29 @@ impl Drop for D3d12Renderer {
     }
 }
 
+fn create_srv_for_tex(
+    device: &ID3D12Device,
+    resource: &ID3D12Resource,
+    cpu_handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    };
+    unsafe {
+        device.CreateShaderResourceView(resource, Some(&desc), cpu_handle);
+    }
+}
+
 fn extract_hwnd(window: &Window) -> Result<HWND, String> {
     let wh = window.window_handle().map_err(|e| format!("window_handle failed: {e}"))?;
     match wh.as_raw() {
@@ -1231,7 +1823,19 @@ fn extract_hwnd(window: &Window) -> Result<HWND, String> {
     }
 }
 
-fn create_device(factory: &IDXGIFactory4) -> Result<(ID3D12Device, String), String> {
+#[inline]
+pub(crate) fn luid_to_u64(luid: windows::Win32::Foundation::LUID) -> u64 {
+    ((luid.HighPart as u32 as u64) << 32) | (luid.LowPart as u64)
+}
+
+/// Enumerates DXGI adapters sorted with discrete / highest-VRAM hardware GPUs first.
+pub fn enumerate_dxgi_adapters() -> Vec<GpuAdapterInfo> {
+    let Ok(factory) = (unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) })
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen_luids = std::collections::HashSet::new();
     let mut idx = 0u32;
     loop {
         let Ok(adapter) = (unsafe { factory.EnumAdapters1(idx) }) else {
@@ -1241,15 +1845,84 @@ fn create_device(factory: &IDXGIFactory4) -> Result<(ID3D12Device, String), Stri
         let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
             continue;
         };
-        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+        let luid = luid_to_u64(desc.AdapterLuid);
+        if !seen_luids.insert(luid) {
+            continue;
+        }
+        let end = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end])
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
+        let vram_mb = (desc.DedicatedVideoMemory as u64) / (1024 * 1024);
+        out.push(GpuAdapterInfo {
+            luid,
+            name,
+            vram_mb,
+            is_software,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.is_software
+            .cmp(&b.is_software)
+            .then_with(|| b.vram_mb.cmp(&a.vram_mb))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+fn create_device(
+    factory: &IDXGIFactory4,
+    preferred_gpu_luid: Option<u64>,
+) -> Result<(ID3D12Device, String), String> {
+    let mut candidates: Vec<(IDXGIAdapter1, u64, String, u64, bool)> = Vec::new();
+    let mut idx = 0u32;
+    loop {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(idx) }) else {
+            break;
+        };
+        idx += 1;
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        let luid = luid_to_u64(desc.AdapterLuid);
+        let is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
+        let vram_mb = (desc.DedicatedVideoMemory as u64) / (1024 * 1024);
+        let end = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end])
+            .trim()
+            .to_string();
+        candidates.push((adapter, luid, name, vram_mb, is_software));
+    }
+
+    // Prefer exact user-selected LUID first; otherwise discrete / highest-VRAM hardware GPU first.
+    candidates.sort_by(|a, b| {
+        let a_pref = preferred_gpu_luid == Some(a.1);
+        let b_pref = preferred_gpu_luid == Some(b.1);
+        b_pref
+            .cmp(&a_pref)
+            .then_with(|| a.4.cmp(&b.4))
+            .then_with(|| b.3.cmp(&a.3))
+    });
+
+    for (adapter, luid, name, _, is_software) in candidates {
+        if is_software && preferred_gpu_luid != Some(luid) {
             continue;
         }
         let mut dev: Option<ID3D12Device> = None;
         if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut dev) }.is_ok() {
             if let Some(d) = dev {
-                let name = String::from_utf16_lossy(
-                    &desc.Description[..desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len())],
-                );
                 return Ok((d, name));
             }
         }
@@ -1268,26 +1941,29 @@ fn create_backbuffer_rtvs(
     swap_chain: &IDXGISwapChain3,
     rtv_heap: &ID3D12DescriptorHeap,
     rtv_stride: u32,
-    out: &mut [Option<ID3D12Resource>; FRAME_COUNT],
+    out: &mut [Option<ID3D12Resource>],
 ) -> Result<(), String> {
     let base = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
-    for i in 0..FRAME_COUNT {
+    for (i, slot) in out.iter_mut().enumerate() {
         let bb: ID3D12Resource = unsafe { swap_chain.GetBuffer(i as u32) }
             .map_err(|e| format!("GetBuffer({i}) failed: {e}"))?;
         let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: base.ptr + (i as u32 * rtv_stride) as usize,
         };
         unsafe { device.CreateRenderTargetView(&bb, None, handle) };
-        out[i] = Some(bb);
+        *slot = Some(bb);
     }
     Ok(())
 }
 
 fn create_frame_ctx(device: &ID3D12Device) -> Result<FrameCtx, String> {
+    create_frame_ctx_with_cap(device, 256 * 1024)
+}
+
+fn create_frame_ctx_with_cap(device: &ID3D12Device, cap: usize) -> Result<FrameCtx, String> {
     let allocator: ID3D12CommandAllocator =
         unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
             .map_err(|e| format!("CreateCommandAllocator failed: {e}"))?;
-    let cap = 256 * 1024;
     let upload_buf = create_upload_buffer(device, cap)?;
     let upload_ptr = map_buffer(&upload_buf)?;
     Ok(FrameCtx {

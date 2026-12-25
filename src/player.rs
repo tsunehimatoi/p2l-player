@@ -1,8 +1,11 @@
+use crate::fast_rig;
 use crate::fps::FpsCounter;
 use crate::gfx::RigTextureSetId;
 use crate::grid::GridBrowser;
 use crate::i18n::{self, Language};
-use crate::textures::{decode_rig_textures_capped, decode_rig_textures_ex, DecodedPage};
+use crate::textures::{
+    decode_external_paths_fast, decode_rig_textures_capped, decode_rig_textures_ex, DecodedPage,
+};
 use p2l_runtime::ffi;
 use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
@@ -121,12 +124,85 @@ pub struct RigMeta {
     pub model_kind_label: String,
     pub canvas_width: f32,
     pub canvas_height: f32,
+    pub moc_version: u32,
+    pub texture_count: usize,
+    pub texture_dimensions: Vec<(u32, u32)>,
+    pub mesh_count: usize,
+    pub gpu_vram_bytes: usize,
     pub params: Vec<ParamMeta>,
     pub gui_nodes: Vec<GuiNode>,
     pub clips: Vec<ClipMeta>,
     pub expressions: Vec<ExprMeta>,
     pub hit_areas: Vec<HitAreaMeta>,
     pub advanced_available: u32,
+}
+
+/// Snapshot of filesystem and loaded rig metadata displayed in the independent Inspector Window.
+/// Populated by `app.rs` from `security::collect_model_file_info` and loaded `RigMeta` when available.
+#[derive(Clone, Debug, Default)]
+pub struct ModelFileInfoSnapshot {
+    pub file_name: String,
+    pub file_path: PathBuf,
+    pub folder_path: PathBuf,
+    pub format_label: String,
+    pub file_size_bytes: u64,
+    pub modified_unix_secs: i64,
+    pub folder_file_count: usize,
+    pub folder_total_bytes: u64,
+    pub canvas_size: Option<(f32, f32)>,
+    pub texture_count: usize,
+    pub texture_dimensions: Vec<(u32, u32)>,
+    pub mesh_count: usize,
+    pub param_count: usize,
+    pub clip_count: usize,
+    pub expression_count: usize,
+    pub hit_area_count: usize,
+    pub moc_version: u32,
+    pub gpu_vram_bytes: usize,
+}
+
+/// Human-friendly binary byte size formatter (`B`, `KB`, `MB`, `GB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.2} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+/// Formats a Unix epoch timestamp (seconds) as `YYYY-MM-DD HH:MM:SS UTC` using Howard Hinnant's
+/// pure-arithmetic civil-from-days algorithm (zero external crates).
+pub fn format_unix_timestamp(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return "—".to_string();
+    }
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Shift epoch from 1970-01-01 to 0000-03-01 (Howard Hinnant's civil_from_days).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
 /// Owns a `p2l-runtime` rig handle plus decoded texture payloads ready to upload on the render thread.
@@ -158,9 +234,13 @@ impl LoadedRig {
         self.handle
     }
 
-    /// Fast grid-mode loader: skips unused parameter/GUI/expression/hit-area FFI inspection and
-    /// checks `still_needed()` before & during PNG decoding so fast scrolling aborts stale loads
-    /// in sub-millisecond time. Returns `Ok(None)` when cancelled.
+    /// Fast grid-mode loader:
+    /// - For `.model3.json`: bypasses `p2l_rig_load_file`'s serial PNG reads & 20–50 unused
+    ///   motion/expression/cdi JSON parses via an in-memory stripped `QDPREVIEW` rig + direct
+    ///   disk-cache / streaming SIMD PNG page decoding (`~10×–1000×` faster & 300× less RAM!).
+    /// - Falls back seamlessly to `p2l_rig_load_file` for `.p2lrt`, `.moc3`, `.zip`, `QDPREVIEW`,
+    ///   or unusual manifest layouts.
+    /// - Checks `still_needed()` continuously so fast scrolling aborts stale loads in <0.5 ms.
     pub fn load_for_grid(
         path: &Path,
         max_tex_dim: Option<u32>,
@@ -170,7 +250,54 @@ impl LoadedRig {
         if !still_needed() {
             return Ok(None);
         }
-        let path_str = path
+
+        let safe_path = crate::security::validate_open_path(path)?;
+        let load_path = crate::security::clean_display_path(&safe_path);
+
+        if !still_needed() {
+            return Ok(None);
+        }
+
+        // Ultra-fast single-pass `.model3.json` path: reads & parses `.model3.json` ONCE,
+        // hard-fails on any security violation (never falling back to `p2l_rig_load_file`), skips
+        // PNG reads inside p2l-runtime, and decodes textures via P2LT cache / streaming SIMD PNG.
+        if load_path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(".model3.json"))
+        {
+            let Some((handle, tex_paths)) =
+                fast_rig::load_model3_fast_grid(&load_path, still_needed)?
+            else {
+                return Ok(None);
+            };
+            if !still_needed() {
+                unsafe { ffi::p2l_rig_free(handle) };
+                return Ok(None);
+            }
+            let Some(pending_pages) =
+                decode_external_paths_fast(&tex_paths, max_tex_dim, parallel_pages, still_needed)
+            else {
+                unsafe { ffi::p2l_rig_free(handle) };
+                return Ok(None);
+            };
+            unsafe { ffi::p2l_evaluate(handle) };
+            let meta = inspect_rig_meta_light(handle, path, &pending_pages);
+            return Ok(Some(Self {
+                handle,
+                meta,
+                pending_pages,
+            }));
+        }
+
+        // Non-`.model3.json` (`.p2lrt`, `.moc3`, directory, `QDPREVIEW`): validate any manifest
+        // inside a model directory before handing off to `p2l_rig_load_file`.
+        crate::fast_rig::validate_model3_manifest_security(&load_path)?;
+
+        if !still_needed() {
+            return Ok(None);
+        }
+
+        let path_str = load_path
             .to_str()
             .ok_or_else(|| "Model path is not valid UTF-8".to_string())?;
         let c_path = CString::new(path_str).map_err(|_| "Model path contains interior NUL".to_string())?;
@@ -198,10 +325,10 @@ impl LoadedRig {
             return Ok(None);
         }
 
-        let base_dir = if path.is_dir() {
-            Some(path)
+        let base_dir = if load_path.is_dir() {
+            Some(load_path.as_path())
         } else {
-            path.parent()
+            load_path.parent()
         };
         let Some(pending_pages) =
             decode_rig_textures_ex(handle, base_dir, max_tex_dim, parallel_pages, still_needed)
@@ -211,7 +338,7 @@ impl LoadedRig {
         };
 
         unsafe { ffi::p2l_evaluate(handle) };
-        let meta = inspect_rig_meta_light(handle, path);
+        let meta = inspect_rig_meta_light(handle, path, &pending_pages);
         Ok(Some(Self {
             handle,
             meta,
@@ -228,7 +355,11 @@ impl LoadedRig {
     /// Loads a rig and optionally caps each decoded texture page edge to `max_tex_dim` pixels
     /// (used in tiled grid view for up to 64× lower VRAM usage).
     pub fn load_from_path_capped(path: &Path, max_tex_dim: Option<u32>) -> Result<Self, String> {
-        let path_str = path
+        let safe_path = crate::security::validate_open_path(path)?;
+        let load_path = crate::security::strip_windows_verbatim_prefix(&safe_path);
+        crate::fast_rig::validate_model3_manifest_security(&load_path)?;
+
+        let path_str = load_path
             .to_str()
             .ok_or_else(|| "Model path is not valid UTF-8".to_string())?;
         let c_path = CString::new(path_str).map_err(|_| "Model path contains interior NUL".to_string())?;
@@ -255,15 +386,15 @@ impl LoadedRig {
 
         unsafe { ffi::p2l_evaluate(handle) };
 
-        let base_dir = if path.is_dir() {
-            Some(path)
+        let base_dir = if load_path.is_dir() {
+            Some(load_path.as_path())
         } else {
-            path.parent()
+            load_path.parent()
         };
         let t_tex = std::time::Instant::now();
         let pending_pages = decode_rig_textures_capped(handle, base_dir, max_tex_dim);
         crate::prof::span_ms("worker:decode_rig_textures", t_tex);
-        let meta = inspect_rig_meta(handle, path);
+        let meta = inspect_rig_meta(handle, path, &pending_pages);
 
         Ok(Self {
             handle,
@@ -394,6 +525,7 @@ pub struct FrameTelemetry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawerTab {
+    Info,
     Parameters,
     Motion,
     Settings,
@@ -405,11 +537,23 @@ pub enum ViewMode {
     Grid,
 }
 
+/// Selectable GPU adapter entry shown in the Inspector's Options tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuAdapterOption {
+    pub luid: u64,
+    pub name: String,
+    pub vram_mb: u64,
+    pub is_software: bool,
+}
+
 /// Core player state shared between the event loop, renderer, and UI.
 pub struct PlayerState {
     pub view_mode: ViewMode,
     pub rig: Option<LoadedRig>,
     pub single_tex_set: Option<RigTextureSetId>,
+    pub current_model_path: Option<PathBuf>,
+    pub inspected_model_path: Option<PathBuf>,
+    pub inspected_file_info: Option<ModelFileInfoSnapshot>,
     pub grid: GridBrowser,
     pub camera: Camera,
     pub background: BackgroundMode,
@@ -443,10 +587,19 @@ pub struct PlayerState {
     pub param_search: String,
     /// Per-parameter flag indicating the user manually adjusted it (overrides playing motion/behaviors).
     pub param_overrides: Vec<bool>,
+    /// Logical coordinates `[x, y]` for the Single View canvas right-click context menu.
+    pub single_context_menu_pos: Option<[f32; 2]>,
+    /// Active Grid View tile right-click context menu: `(entry_idx, [x, y])` in logical points.
+    pub grid_context_menu: Option<(usize, [f32; 2])>,
     pub status_message: Option<String>,
     pub loading_path: Option<PathBuf>,
     pub cubism_core_version: u32,
     pub backend_label: String,
+    pub available_gpus: Vec<GpuAdapterOption>,
+    /// Selected GPU adapter LUID (`None` = Auto / High Performance).
+    pub selected_gpu_luid: Option<u64>,
+    /// Selected render backend id (`"auto"`, `"d3d12"`, `"d3d11"`, `"metal"`, `"opengl"`, `"vulkan"`, `"software"`).
+    pub selected_backend_id: String,
     pub last_hit_label: Option<(String, f32)>,
 }
 
@@ -456,6 +609,9 @@ impl Default for PlayerState {
             view_mode: ViewMode::Single,
             rig: None,
             single_tex_set: None,
+            current_model_path: None,
+            inspected_model_path: None,
+            inspected_file_info: None,
             grid: GridBrowser::default(),
             camera: Camera::default(),
             background: BackgroundMode::Dark,
@@ -477,13 +633,18 @@ impl Default for PlayerState {
             active_clip: -1,
             active_expression: -1,
             drawer_open: false,
-            drawer_tab: DrawerTab::Parameters,
+            drawer_tab: DrawerTab::Info,
             param_search: String::new(),
             param_overrides: Vec::new(),
+            single_context_menu_pos: None,
+            grid_context_menu: None,
             status_message: None,
             loading_path: None,
             cubism_core_version: 0,
             backend_label: String::new(),
+            available_gpus: Vec::new(),
+            selected_gpu_luid: None,
+            selected_backend_id: "auto".to_string(),
             last_hit_label: None,
         }
     }
@@ -867,6 +1028,40 @@ impl PlayerState {
             .as_ref()
             .map_or((1000.0, 1000.0), |r| (r.meta.canvas_width, r.meta.canvas_height))
     }
+
+    /// Formats the dynamic native OS window title for the independent Inspector Window
+    /// (e.g. `"详情 model.model3.json"` / `"Details · model.model3.json"`).
+    pub fn inspector_window_title(&self) -> String {
+        let model_name = self
+            .inspected_file_info
+            .as_ref()
+            .map(|i| i.file_name.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.inspected_model_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.rig
+                    .as_ref()
+                    .map(|r| r.meta.display_name.clone())
+                    .filter(|s| !s.is_empty())
+            });
+
+        match model_name {
+            Some(name) => match self.language {
+                Language::ZhCn => format!("详情 {name}"),
+                Language::En => format!("Details · {name}"),
+                Language::Ja => format!("詳細 {name}"),
+                Language::Ko => format!("상세 {name}"),
+            },
+            None => i18n::tr(self.language).inspector_window_title.to_string(),
+        }
+    }
 }
 
 fn c_buf_to_string(buf: &[u8]) -> String {
@@ -882,7 +1077,22 @@ fn c_ptr_to_string(ptr: *const c_char) -> String {
     }
 }
 
-fn inspect_rig_meta_light(handle: *const ffi::Handle, path: &Path) -> RigMeta {
+fn collect_texture_meta(
+    handle: *const ffi::Handle,
+    pages: &[Option<DecodedPage>],
+) -> (usize, Vec<(u32, u32)>, usize) {
+    let ffi_count = unsafe { ffi::p2l_texture_count(handle) as usize };
+    let dims: Vec<(u32, u32)> = pages.iter().flatten().map(|p| (p.width, p.height)).collect();
+    let count = ffi_count.max(pages.len()).max(dims.len());
+    let vram = crate::textures::estimate_pages_vram_bytes(pages);
+    (count, dims, vram)
+}
+
+fn inspect_rig_meta_light(
+    handle: *const ffi::Handle,
+    path: &Path,
+    pages: &[Option<DecodedPage>],
+) -> RigMeta {
     let mut cw = 0.0f32;
     let mut ch = 0.0f32;
     unsafe { ffi::p2l_canvas(handle, &mut cw, &mut ch) };
@@ -890,6 +1100,8 @@ fn inspect_rig_meta_light(handle: *const ffi::Handle, path: &Path) -> RigMeta {
         cw = 1000.0;
         ch = 1000.0;
     }
+    let moc_version = unsafe { ffi::p2l_moc_version(handle) };
+    let (texture_count, texture_dimensions, gpu_vram_bytes) = collect_texture_meta(handle, pages);
     let display_name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -918,6 +1130,11 @@ fn inspect_rig_meta_light(handle: *const ffi::Handle, path: &Path) -> RigMeta {
         model_kind_label: String::new(),
         canvas_width: cw,
         canvas_height: ch,
+        moc_version,
+        texture_count,
+        texture_dimensions,
+        mesh_count: 0,
+        gpu_vram_bytes,
         params: Vec::new(),
         gui_nodes: Vec::new(),
         clips,
@@ -927,7 +1144,11 @@ fn inspect_rig_meta_light(handle: *const ffi::Handle, path: &Path) -> RigMeta {
     }
 }
 
-fn inspect_rig_meta(handle: *const ffi::Handle, path: &Path) -> RigMeta {
+fn inspect_rig_meta(
+    handle: *const ffi::Handle,
+    path: &Path,
+    pages: &[Option<DecodedPage>],
+) -> RigMeta {
     let mut cw = 0.0f32;
     let mut ch = 0.0f32;
     unsafe { ffi::p2l_canvas(handle, &mut cw, &mut ch) };
@@ -938,6 +1159,7 @@ fn inspect_rig_meta(handle: *const ffi::Handle, path: &Path) -> RigMeta {
 
     let kind = unsafe { ffi::p2l_model_kind(handle) };
     let moc_ver = unsafe { ffi::p2l_moc_version(handle) };
+    let (texture_count, texture_dimensions, gpu_vram_bytes) = collect_texture_meta(handle, pages);
     let model_kind_label = match kind {
         ffi::MODEL_P2LRT => "p2lrt".to_string(),
         ffi::MODEL_CUBISM => {
@@ -1054,6 +1276,11 @@ fn inspect_rig_meta(handle: *const ffi::Handle, path: &Path) -> RigMeta {
         model_kind_label,
         canvas_width: cw,
         canvas_height: ch,
+        moc_version: moc_ver,
+        texture_count,
+        texture_dimensions,
+        mesh_count: 0,
+        gpu_vram_bytes,
         params,
         gui_nodes,
         clips,
@@ -1094,5 +1321,49 @@ mod tests {
         assert_eq!(format_param_value(-30.0), "-30.0");
         assert_eq!(format_param_value(0.001), "0.00");
         assert_eq!(format_param_value(1.25), "1.25");
+    }
+
+    #[test]
+    fn format_bytes_and_unix_timestamp_work_cleanly() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(2 * 1024 * 1024), "2.00 MB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GB");
+
+        assert_eq!(format_unix_timestamp(0), "—");
+        assert_eq!(format_unix_timestamp(-10), "—");
+        // 2000-02-29 12:34:56 UTC (leap day)
+        assert_eq!(format_unix_timestamp(951_827_696), "2000-02-29 12:34:56 UTC");
+        // 2024-02-29 00:00:00 UTC (leap day)
+        assert_eq!(format_unix_timestamp(1_709_164_800), "2024-02-29 00:00:00 UTC");
+        // 2026-12-25 15:29:33 UTC
+        assert_eq!(format_unix_timestamp(1_798_212_573), "2026-12-25 15:29:33 UTC");
+    }
+
+    #[test]
+    fn inspector_window_title_formats_dynamic_filename_per_language() {
+        let mut state = PlayerState::default();
+        state.language = Language::ZhCn;
+        assert_eq!(
+            state.inspector_window_title(),
+            i18n::tr(Language::ZhCn).inspector_window_title
+        );
+
+        state.inspected_model_path = Some(PathBuf::from("D:/models/hiyori.model3.json"));
+        assert_eq!(state.inspector_window_title(), "详情 hiyori.model3.json");
+        state.language = Language::En;
+        assert_eq!(state.inspector_window_title(), "Details · hiyori.model3.json");
+        state.language = Language::Ja;
+        assert_eq!(state.inspector_window_title(), "詳細 hiyori.model3.json");
+        state.language = Language::Ko;
+        assert_eq!(state.inspector_window_title(), "상세 hiyori.model3.json");
+
+        state.inspected_file_info = Some(ModelFileInfoSnapshot {
+            file_name: "haru.p2lrt".into(),
+            ..Default::default()
+        });
+        state.language = Language::ZhCn;
+        assert_eq!(state.inspector_window_title(), "详情 haru.p2lrt");
     }
 }

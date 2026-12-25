@@ -5,11 +5,37 @@ use winit::window::Window;
 #[cfg(target_os = "windows")]
 mod d3d11;
 #[cfg(target_os = "windows")]
-mod d3d12;
+pub(crate) mod d3d12;
 #[cfg(target_os = "macos")]
 mod metal;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod gl;
+
+/// Descriptor of a detected graphics adapter for interactive GPU selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuAdapterInfo {
+    pub luid: u64,
+    pub name: String,
+    pub vram_mb: u64,
+    pub is_software: bool,
+}
+
+/// Enumerates all available GPU adapters sorted with discrete / highest-VRAM hardware GPUs first
+/// so `Auto` (`None`) automatically prefers the highest-performance GPU.
+pub fn enumerate_gpu_adapters() -> Vec<GpuAdapterInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        d3d12::enumerate_dxgi_adapters()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        metal::enumerate_metal_adapters()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        gl::enumerate_gl_adapters()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RequestedBackend {
@@ -86,6 +112,27 @@ pub struct RenderFrameParams<'a> {
     pub egui_primitives: &'a [egui::ClippedPrimitive],
 }
 
+/// Frame parameters for the independent secondary OS inspector window (egui-only surface).
+pub struct InspectorFrameParams<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub pixels_per_point: f32,
+    pub dark_theme: bool,
+    pub egui_textures_delta: &'a egui::TexturesDelta,
+    pub egui_primitives: &'a [egui::ClippedPrimitive],
+}
+
+#[inline]
+pub(crate) fn inspector_clear_color(dark_theme: bool) -> [f32; 4] {
+    let c = crate::ui::theme::palette(dark_theme).panel_bg;
+    [
+        c.r() as f32 / 255.0,
+        c.g() as f32 / 255.0,
+        c.b() as f32 / 255.0,
+        1.0,
+    ]
+}
+
 /// Computes a strictly in-bounds physical viewport `[vx, vy, vw, vh]` and corresponding `ps_blit`
 /// UV parameters `[u_span, v_span, u_origin, v_origin]` for a possibly partially-scrolled tile.
 pub(crate) fn compute_clipped_blit(
@@ -150,22 +197,43 @@ pub struct PreinitGpu {
 impl PreinitGpu {
     /// Starts window-independent GPU device, pipeline, and `p2l_gpu` initialization on a
     /// background thread at process start so it overlaps with event loop & window creation.
+    #[allow(dead_code)]
     pub fn start(requested: RequestedBackend) -> Self {
+        Self::start_with_gpu(requested, None)
+    }
+
+    /// Same as [`Self::start`] while honoring an explicit GPU adapter LUID preference.
+    pub fn start_with_gpu(requested: RequestedBackend, preferred_gpu_luid: Option<u64>) -> Self {
         #[cfg(target_os = "windows")]
         {
             let handle = match requested {
                 RequestedBackend::Auto | RequestedBackend::D3d12 => {
-                    Some(WinPreinitHandle::D3d12(std::thread::spawn(d3d12::D3d12Core::new)))
+                    Some(WinPreinitHandle::D3d12(std::thread::spawn(move || {
+                        d3d12::D3d12Core::new_with_gpu(preferred_gpu_luid)
+                    })))
                 }
-                RequestedBackend::D3d11 => Some(WinPreinitHandle::D3d11(std::thread::spawn(|| {
-                    d3d11::D3d11Core::new(d3d11::D3d11HostMode::D3d11ZeroCopy)
-                }))),
-                RequestedBackend::Vulkan => Some(WinPreinitHandle::D3d11(std::thread::spawn(|| {
-                    d3d11::D3d11Core::new(d3d11::D3d11HostMode::Vulkan)
-                }))),
+                RequestedBackend::D3d11 => {
+                    Some(WinPreinitHandle::D3d11(std::thread::spawn(move || {
+                        d3d11::D3d11Core::new_with_gpu(
+                            d3d11::D3d11HostMode::D3d11ZeroCopy,
+                            preferred_gpu_luid,
+                        )
+                    })))
+                }
+                RequestedBackend::Vulkan => {
+                    Some(WinPreinitHandle::D3d11(std::thread::spawn(move || {
+                        d3d11::D3d11Core::new_with_gpu(
+                            d3d11::D3d11HostMode::Vulkan,
+                            preferred_gpu_luid,
+                        )
+                    })))
+                }
                 RequestedBackend::Software => {
-                    Some(WinPreinitHandle::D3d11(std::thread::spawn(|| {
-                        d3d11::D3d11Core::new(d3d11::D3d11HostMode::Software)
+                    Some(WinPreinitHandle::D3d11(std::thread::spawn(move || {
+                        d3d11::D3d11Core::new_with_gpu(
+                            d3d11::D3d11HostMode::Software,
+                            preferred_gpu_luid,
+                        )
                     })))
                 }
                 RequestedBackend::Metal | RequestedBackend::OpenGl => None,
@@ -176,7 +244,9 @@ impl PreinitGpu {
         {
             let handle = match requested {
                 RequestedBackend::Auto | RequestedBackend::Metal => {
-                    Some(std::thread::spawn(metal::MetalCore::new))
+                    Some(std::thread::spawn(move || {
+                        metal::MetalCore::new_with_gpu(preferred_gpu_luid)
+                    }))
                 }
                 _ => None,
             };
@@ -184,7 +254,7 @@ impl PreinitGpu {
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
-            let _ = requested;
+            let _ = (requested, preferred_gpu_luid);
             Self {}
         }
     }
@@ -195,11 +265,23 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    #[allow(dead_code)]
     pub fn new(
         window: &Window,
         width: u32,
         height: u32,
         requested: RequestedBackend,
+        preinit: Option<PreinitGpu>,
+    ) -> Result<Self, String> {
+        Self::new_with_gpu(window, width, height, requested, None, preinit)
+    }
+
+    pub fn new_with_gpu(
+        window: &Window,
+        width: u32,
+        height: u32,
+        requested: RequestedBackend,
+        preferred_gpu_luid: Option<u64>,
         preinit: Option<PreinitGpu>,
     ) -> Result<Self, String> {
         #[cfg(target_os = "windows")]
@@ -213,7 +295,7 @@ impl Renderer {
                             .join()
                             .map_err(|_| "D3D12 pre-init thread panicked".to_string())
                             .and_then(|r| r),
-                        _ => d3d12::D3d12Core::new(),
+                        _ => d3d12::D3d12Core::new_with_gpu(preferred_gpu_luid),
                     }
                     .and_then(|core| d3d12::D3d12Renderer::from_core(core, window, width, height));
 
@@ -221,20 +303,26 @@ impl Renderer {
                         Ok(r) => InnerRenderer::D3d12(r),
                         Err(d3d12_err) => {
                             // 2. Automatic hardware fallback to Direct3D 11 + DirectComposition.
-                            let d3d11_res = d3d11::D3d11Core::new(d3d11::D3d11HostMode::D3d11ZeroCopy)
-                                .and_then(|core| {
-                                    d3d11::D3d11Renderer::from_core(core, window, width, height)
-                                });
+                            let d3d11_res = d3d11::D3d11Core::new_with_gpu(
+                                d3d11::D3d11HostMode::D3d11ZeroCopy,
+                                preferred_gpu_luid,
+                            )
+                            .and_then(|core| {
+                                d3d11::D3d11Renderer::from_core(core, window, width, height)
+                            });
                             match d3d11_res {
                                 Ok(r) => InnerRenderer::D3d11(r),
                                 Err(d3d11_err) => {
                                     // 3. Final fallback to CPU Software renderer on DirectComposition.
-                                    let sw_core = d3d11::D3d11Core::new(d3d11::D3d11HostMode::Software)
-                                        .map_err(|sw_err| {
-                                            format!(
-                                                "All Windows backends failed — D3D12: {d3d12_err}; D3D11: {d3d11_err}; Software: {sw_err}"
-                                            )
-                                        })?;
+                                    let sw_core = d3d11::D3d11Core::new_with_gpu(
+                                        d3d11::D3d11HostMode::Software,
+                                        preferred_gpu_luid,
+                                    )
+                                    .map_err(|sw_err| {
+                                        format!(
+                                            "All Windows backends failed — D3D12: {d3d12_err}; D3D11: {d3d11_err}; Software: {sw_err}"
+                                        )
+                                    })?;
                                     InnerRenderer::D3d11(d3d11::D3d11Renderer::from_core(
                                         sw_core, window, width, height,
                                     )?)
@@ -248,7 +336,7 @@ impl Renderer {
                         Some(WinPreinitHandle::D3d12(h)) => h
                             .join()
                             .map_err(|_| "D3D12 pre-init thread panicked".to_string())??,
-                        _ => d3d12::D3d12Core::new()?,
+                        _ => d3d12::D3d12Core::new_with_gpu(preferred_gpu_luid)?,
                     };
                     InnerRenderer::D3d12(d3d12::D3d12Renderer::from_core(core, window, width, height)?)
                 }
@@ -257,7 +345,10 @@ impl Renderer {
                         Some(WinPreinitHandle::D3d11(h)) => h
                             .join()
                             .map_err(|_| "D3D11 pre-init thread panicked".to_string())??,
-                        _ => d3d11::D3d11Core::new(d3d11::D3d11HostMode::D3d11ZeroCopy)?,
+                        _ => d3d11::D3d11Core::new_with_gpu(
+                            d3d11::D3d11HostMode::D3d11ZeroCopy,
+                            preferred_gpu_luid,
+                        )?,
                     };
                     InnerRenderer::D3d11(d3d11::D3d11Renderer::from_core(core, window, width, height)?)
                 }
@@ -266,7 +357,10 @@ impl Renderer {
                         Some(WinPreinitHandle::D3d11(h)) => h
                             .join()
                             .map_err(|_| "Vulkan pre-init thread panicked".to_string())??,
-                        _ => d3d11::D3d11Core::new(d3d11::D3d11HostMode::Vulkan)?,
+                        _ => d3d11::D3d11Core::new_with_gpu(
+                            d3d11::D3d11HostMode::Vulkan,
+                            preferred_gpu_luid,
+                        )?,
                     };
                     InnerRenderer::D3d11(d3d11::D3d11Renderer::from_core(core, window, width, height)?)
                 }
@@ -275,7 +369,10 @@ impl Renderer {
                         Some(WinPreinitHandle::D3d11(h)) => h
                             .join()
                             .map_err(|_| "Software pre-init thread panicked".to_string())??,
-                        _ => d3d11::D3d11Core::new(d3d11::D3d11HostMode::Software)?,
+                        _ => d3d11::D3d11Core::new_with_gpu(
+                            d3d11::D3d11HostMode::Software,
+                            preferred_gpu_luid,
+                        )?,
                     };
                     InnerRenderer::D3d11(d3d11::D3d11Renderer::from_core(core, window, width, height)?)
                 }
@@ -298,7 +395,7 @@ impl Renderer {
                         Some(h) => h
                             .join()
                             .map_err(|_| "GPU pre-init thread panicked".to_string())??,
-                        None => metal::MetalCore::new()?,
+                        None => metal::MetalCore::new_with_gpu(preferred_gpu_luid)?,
                     };
                     metal::MetalRenderer::from_core(core, window, width, height)?
                 }
@@ -312,7 +409,7 @@ impl Renderer {
         };
         #[cfg(all(unix, not(target_os = "macos")))]
         let inner = {
-            let _ = preinit;
+            let _ = (preinit, preferred_gpu_luid);
             gl::GlRenderer::new(window, width, height, requested)?
         };
         Ok(Self { inner })
@@ -377,6 +474,78 @@ impl Renderer {
         #[cfg(not(target_os = "windows"))]
         self.inner.render(params)
     }
+
+    /// Attaches a lightweight secondary OS window surface for rendering the detached inspector UI
+    /// while sharing the primary GPU device, queue, and UI pipeline state.
+    pub fn attach_inspector_window(
+        &mut self,
+        window: &Window,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        match &mut self.inner {
+            InnerRenderer::D3d12(r) => r.attach_inspector_window(window, width, height),
+            InnerRenderer::D3d11(r) => r.attach_inspector_window(window, width, height),
+        }
+        #[cfg(not(target_os = "windows"))]
+        self.inner.attach_inspector_window(window, width, height)
+    }
+
+    #[allow(dead_code)]
+    pub fn has_inspector_window(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        match &self.inner {
+            InnerRenderer::D3d12(r) => r.has_inspector_window(),
+            InnerRenderer::D3d11(r) => r.has_inspector_window(),
+        }
+        #[cfg(not(target_os = "windows"))]
+        self.inner.has_inspector_window()
+    }
+
+    pub fn resize_inspector(&mut self, width: u32, height: u32) {
+        #[cfg(target_os = "windows")]
+        match &mut self.inner {
+            InnerRenderer::D3d12(r) => r.resize_inspector(width, height),
+            InnerRenderer::D3d11(r) => r.resize_inspector(width, height),
+        }
+        #[cfg(not(target_os = "windows"))]
+        self.inner.resize_inspector(width, height);
+    }
+
+    pub fn render_inspector(&mut self, params: InspectorFrameParams<'_>) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        match &mut self.inner {
+            InnerRenderer::D3d12(r) => r.render_inspector(params),
+            InnerRenderer::D3d11(r) => r.render_inspector(params),
+        }
+        #[cfg(not(target_os = "windows"))]
+        self.inner.render_inspector(params)
+    }
+
+    pub fn detach_inspector_window(&mut self) {
+        #[cfg(target_os = "windows")]
+        match &mut self.inner {
+            InnerRenderer::D3d12(r) => r.detach_inspector_window(),
+            InnerRenderer::D3d11(r) => r.detach_inspector_window(),
+        }
+        #[cfg(not(target_os = "windows"))]
+        self.inner.detach_inspector_window();
+    }
+
+    /// Marks the renderer for immediate process-exit teardown so `Drop` skips synchronous GPU idle
+    /// waits and hundreds of per-target/per-texture FFI destruction calls after the window is
+    /// already hidden/closed. Normal runtime `release_grid_targets()` / `free_rig_texture_set()`
+    /// remain 100% leak-free.
+    pub fn prepare_fast_exit(&mut self) {
+        #[cfg(target_os = "windows")]
+        match &mut self.inner {
+            InnerRenderer::D3d12(r) => r.prepare_fast_exit(),
+            InnerRenderer::D3d11(r) => r.prepare_fast_exit(),
+        }
+        #[cfg(not(target_os = "windows"))]
+        self.inner.prepare_fast_exit();
+    }
 }
 
 /// Converts an `egui::ImageData` into premultiplied RGBA8 bytes.
@@ -406,7 +575,37 @@ pub(crate) fn egui_image_to_rgba_premul(image: &egui::ImageData) -> (u32, u32, V
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_clipped_blit, RequestedBackend};
+    use super::{
+        compute_clipped_blit, enumerate_gpu_adapters, inspector_clear_color, RequestedBackend,
+    };
+
+    #[test]
+    fn gpu_adapter_enumeration_sorts_hardware_highest_vram_first() {
+        let gpus = enumerate_gpu_adapters();
+        for pair in gpus.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            assert!(
+                a.is_software <= b.is_software,
+                "hardware GPUs must sort before software adapters: {gpus:?}"
+            );
+            if a.is_software == b.is_software {
+                assert!(
+                    a.vram_mb >= b.vram_mb,
+                    "adapters must sort by VRAM descending: {gpus:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inspector_clear_color_is_opaque_and_tracks_theme() {
+        let dark = inspector_clear_color(true);
+        let light = inspector_clear_color(false);
+        assert_eq!(dark[3], 1.0);
+        assert_eq!(light[3], 1.0);
+        // Dark theme panel is darker than light theme panel.
+        assert!(dark[0] < light[0] && dark[1] < light[1] && dark[2] < light[2]);
+    }
 
     #[test]
     fn requested_backend_parses_all_variants_case_insensitively() {

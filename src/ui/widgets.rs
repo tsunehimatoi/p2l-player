@@ -76,17 +76,17 @@ pub fn bar_chip(
         }
 
         let border_col = lerp_color(
-            lerp_color(Color32::TRANSPARENT, p.border_hover, hover_t * 0.65),
-            p.accent,
+            lerp_color(Color32::TRANSPARENT, p.border, hover_t * 0.7),
+            p.border_hover,
             active_t,
         );
         let fg = lerp_color(
-            lerp_color(p.text_primary, Color32::WHITE, if dark { hover_t * 0.35 } else { 0.0 }),
+            lerp_color(p.text_primary, Color32::WHITE, if dark { hover_t * 0.2 } else { 0.0 }),
             p.selection_text,
             active_t,
         );
 
-        let r = CornerRadius::same(theme::CORNER_CONTROL);
+        let r = CornerRadius::ZERO;
         ui.painter().rect_filled(rect, r, bg);
         if border_col.a() > 0 {
             ui.painter()
@@ -142,14 +142,14 @@ pub fn icon_button_ex(
         if enabled && resp.is_pointer_button_down_on() {
             bg = lerp_color(bg, p.control_active, 0.5);
         }
-        let border_col = lerp_color(Color32::TRANSPARENT, p.accent, active_t);
+        let border_col = lerp_color(Color32::TRANSPARENT, p.border_hover, active_t);
         let fg = if !enabled {
             with_alpha(p.text_muted, 110)
         } else {
             lerp_color(p.text_primary, p.selection_text, active_t)
         };
 
-        let r = CornerRadius::same(theme::CORNER_CONTROL);
+        let r = CornerRadius::ZERO;
         if bg.a() > 0 {
             ui.painter().rect_filled(rect, r, bg);
         }
@@ -207,14 +207,14 @@ pub fn fixed_mono_chip(
         if enabled && resp.is_pointer_button_down_on() {
             bg = lerp_color(bg, p.control_active, 0.5);
         }
-        let border_col = lerp_color(Color32::TRANSPARENT, p.accent, active_t);
+        let border_col = lerp_color(Color32::TRANSPARENT, p.border_hover, active_t);
         let fg = if !enabled {
             with_alpha(p.text_muted, 110)
         } else {
             lerp_color(p.text_primary, p.selection_text, active_t)
         };
 
-        let r = CornerRadius::same(theme::CORNER_CONTROL);
+        let r = CornerRadius::ZERO;
         if bg.a() > 0 {
             ui.painter().rect_filled(rect, r, bg);
         }
@@ -233,7 +233,7 @@ pub fn fixed_mono_chip(
     resp
 }
 
-/// Accent primary button (`accent` -> `accentHover` over 80ms).
+/// Restrained primary action button (`accent` -> `accentHover` over 80ms, sharp zero-radius).
 pub fn accent_button(ui: &mut Ui, dark: bool, id_salt: &str, icon: Option<Icon>, label: &str, min_w: f32) -> Response {
     let p = theme::palette(dark);
     let font = FontId::proportional(12.0);
@@ -255,7 +255,13 @@ pub fn accent_button(ui: &mut Ui, dark: bool, id_salt: &str, icon: Option<Icon>,
             bg = lerp_color(bg, Color32::BLACK, 0.14);
         }
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(theme::CORNER_CONTROL), bg);
+            .rect_filled(rect, CornerRadius::ZERO, bg);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, with_alpha(p.border_hover, 140)),
+            StrokeKind::Inside,
+        );
 
         let mut x = rect.center().x - content_w * 0.5;
         if let Some(ic) = icon {
@@ -302,14 +308,13 @@ pub fn gliding_segmented_tabs(
     let height = 26.0;
     let (outer, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
 
-    // Recessed track container
-    let r_outer = CornerRadius::same(theme::CORNER_CONTROL + 1);
+    // Recessed sharp track container (zero corner radius, zero inner gap)
+    let r_outer = CornerRadius::ZERO;
     ui.painter().rect_filled(outer, r_outer, p.input_bg);
     ui.painter()
         .rect_stroke(outer, r_outer, Stroke::new(1.0_f32, p.divider), StrokeKind::Inside);
 
-    let pad = 2.0;
-    let inner = outer.shrink(pad);
+    let inner = outer.shrink(1.0);
     let seg_w = inner.width() / count as f32;
 
     // Animate indicator position smoothly over MOTION_QUICK (100ms).
@@ -320,10 +325,16 @@ pub fn gliding_segmented_tabs(
         Pos2::new(inner.left() + anim_idx * seg_w, inner.top()),
         Vec2::new(seg_w, inner.height()),
     );
-    let r_pill = CornerRadius::same(theme::CORNER_CONTROL);
+    let r_pill = CornerRadius::ZERO;
     ui.painter().rect_filled(pill_rect, r_pill, p.selection);
-    ui.painter()
-        .rect_stroke(pill_rect, r_pill, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
+    // Understated crisp bottom indicator hairline instead of a loud full border box
+    ui.painter().line_segment(
+        [
+            Pos2::new(pill_rect.left(), pill_rect.bottom() - 0.75),
+            Pos2::new(pill_rect.right(), pill_rect.bottom() - 0.75),
+        ],
+        Stroke::new(1.5_f32, p.accent),
+    );
 
     let mut clicked = None;
     let font = FontId::proportional(11.5);
@@ -480,14 +491,14 @@ pub fn dcc_param_slider(
             live_value
         };
 
-        // Base track hairline (matches `DirectTrackSkiaResources`: crisp 2.5px recessed line)
-        let track_h = 2.5;
+        // Base track hairline
+        let track_h = 2.0;
         let track_rect = Rect::from_min_max(
             Pos2::new(track_left, cy - track_h * 0.5),
             Pos2::new(track_right, cy + track_h * 0.5),
         );
         ui.painter()
-            .rect_filled(track_rect, CornerRadius::same(2), with_alpha(p.text_muted, 95));
+            .rect_filled(track_rect, CornerRadius::ZERO, with_alpha(p.text_muted, 85));
 
         // Bipolar fill from default_val to shown_val
         let def_x = val_to_x(default_val);
@@ -498,30 +509,30 @@ pub fn dcc_param_slider(
             let base_fill = if overridden {
                 lerp_color(p.accent, p.accent_hover, hover_t)
             } else {
-                with_alpha(p.accent, if dark { 175 } else { 190 })
+                with_alpha(p.accent, if dark { 155 } else { 170 })
             };
             let fill_rect = Rect::from_min_max(
                 Pos2::new(fill_x0, cy - track_h * 0.5),
                 Pos2::new(fill_x1, cy + track_h * 0.5),
             );
             ui.painter()
-                .rect_filled(fill_rect, CornerRadius::same(2), base_fill);
+                .rect_filled(fill_rect, CornerRadius::ZERO, base_fill);
         }
 
-        // Circular keyform dots (exact `DirectTrackSkiaResources` aesthetic)
-        let key_r_base = 2.8;
-        let key_stroke_col = with_alpha(p.text_muted, 215);
+        // Keyform markers along track
+        let key_r_base = 2.6;
+        let key_stroke_col = with_alpha(p.text_muted, 195);
         for &kv in key_points {
             let mx = val_to_x(kv);
             let is_hovered = hover_key.is_some_and(|hk| (hk - kv).abs() <= eps);
             let is_at_val = (shown_val - kv).abs() <= eps;
-            let r = if is_hovered { key_r_base * 1.35 } else { key_r_base };
+            let r = if is_hovered { key_r_base * 1.25 } else { key_r_base };
 
             if is_hovered {
                 ui.painter().circle_filled(
                     Pos2::new(mx, cy),
-                    r * 1.85,
-                    with_alpha(p.accent, 58),
+                    r * 1.6,
+                    with_alpha(p.accent, 30),
                 );
             }
 
@@ -532,23 +543,23 @@ pub fn dcc_param_slider(
                 ui.painter().circle_stroke(
                     Pos2::new(mx, cy),
                     r,
-                    Stroke::new(1.15_f32, if is_hovered { p.accent } else { key_stroke_col }),
+                    Stroke::new(1.1_f32, if is_hovered { p.accent } else { key_stroke_col }),
                 );
             }
         }
 
-        // Crisp circular thumb at shown_val
+        // Restrained thumb at shown_val
         let thumb_center = Pos2::new(cur_x, cy);
-        let thumb_r = 4.3 + hover_t * 0.7 + drag_t * 0.5;
+        let thumb_r = 4.0 + hover_t * 0.5 + drag_t * 0.4;
         if hover_t > 0.01 {
             ui.painter().circle_filled(
                 thumb_center,
-                thumb_r + 2.8 * hover_t,
-                with_alpha(p.accent, (hover_t * 54.0) as u8),
+                thumb_r + 2.0 * hover_t,
+                with_alpha(p.accent, (hover_t * 28.0) as u8),
             );
         }
         let thumb_fill = if dark {
-            Color32::from_rgb(0xE0, 0xE6, 0xED)
+            Color32::from_rgb(0xDC, 0xE0, 0xE6)
         } else {
             Color32::WHITE
         };
@@ -556,10 +567,10 @@ pub fn dcc_param_slider(
         let thumb_ring = if overridden {
             lerp_color(p.accent, p.accent_hover, hover_t.max(drag_t))
         } else {
-            lerp_color(p.highlight, p.accent, hover_t.max(drag_t))
+            lerp_color(p.border_hover, p.accent, hover_t.max(drag_t))
         };
         ui.painter()
-            .circle_stroke(thumb_center, thumb_r, Stroke::new(1.3_f32, thumb_ring));
+            .circle_stroke(thumb_center, thumb_r, Stroke::new(1.2_f32, thumb_ring));
 
         // Floating key-value callout badge when hovering a key dot
         if let Some(hk) = hover_key {
@@ -573,7 +584,7 @@ pub fn dcc_param_slider(
             let bx = (hx - badge_sz.x * 0.5).clamp(rect.left(), (rect.right() - badge_sz.x).max(rect.left()));
             let badge_rect = Rect::from_min_size(Pos2::new(bx, rect.top() - 2.0), badge_sz);
             ui.painter()
-                .rect_filled(badge_rect, CornerRadius::same(3), p.selection);
+                .rect_filled(badge_rect, CornerRadius::ZERO, p.selection);
             ui.painter().galley(badge_rect.min + pad, galley, p.selection_text);
         }
     }
@@ -626,15 +637,15 @@ pub fn dcc_timeline_scrubber(
         let active = enabled && (resp.hovered() || resp.dragged());
         let hover_t = ui.ctx().animate_bool_with_time(id.with("h"), active, MOTION_INSTANT);
 
-        let track_h = 3.5 + hover_t * 1.0;
+        let track_h = 3.0 + hover_t * 0.8;
         let track = Rect::from_min_max(
             Pos2::new(left, cy - track_h * 0.5),
             Pos2::new(right, cy + track_h * 0.5),
         );
-        ui.painter().rect_filled(track, CornerRadius::same(2), p.input_bg);
+        ui.painter().rect_filled(track, CornerRadius::ZERO, p.input_bg);
         ui.painter().rect_stroke(
             track,
-            CornerRadius::same(2),
+            CornerRadius::ZERO,
             Stroke::new(1.0_f32, with_alpha(p.border, if enabled { 255 } else { 130 })),
             StrokeKind::Outside,
         );
@@ -647,33 +658,32 @@ pub fn dcc_timeline_scrubber(
                 Pos2::new(head_x, cy + track_h * 0.5),
             );
             let fill_col = lerp_color(p.accent, p.accent_hover, hover_t);
-            ui.painter().rect_filled(fill, CornerRadius::same(2), fill_col);
+            ui.painter().rect_filled(fill, CornerRadius::ZERO, fill_col);
 
             if resp.hovered() && !resp.dragged() {
                 if let Some(hp) = resp.hover_pos() {
                     let hx = hp.x.clamp(left, right);
                     ui.painter().line_segment(
                         [Pos2::new(hx, cy - 6.0), Pos2::new(hx, cy + 6.0)],
-                        Stroke::new(1.0_f32, with_alpha(p.text_primary, 135)),
+                        Stroke::new(1.0_f32, with_alpha(p.text_primary, 110)),
                     );
                 }
             }
 
-            let cap_r = 4.2 + hover_t * 1.2;
-            if hover_t > 0.01 {
-                ui.painter().circle_filled(
-                    Pos2::new(head_x, cy),
-                    cap_r + 3.0 * hover_t,
-                    with_alpha(p.accent, (hover_t * 60.0) as u8),
-                );
-            }
-            ui.painter().circle_filled(
-                Pos2::new(head_x, cy),
-                cap_r,
-                if dark { Color32::from_rgb(0xE0, 0xE6, 0xED) } else { Color32::WHITE },
+            let cap_w = 5.0 + hover_t * 1.0;
+            let cap_h = 10.0 + hover_t * 1.5;
+            let cap_rect = Rect::from_center_size(Pos2::new(head_x, cy), Vec2::new(cap_w, cap_h));
+            ui.painter().rect_filled(
+                cap_rect,
+                CornerRadius::ZERO,
+                if dark { Color32::from_rgb(0xDC, 0xE0, 0xE6) } else { Color32::WHITE },
             );
-            ui.painter()
-                .circle_stroke(Pos2::new(head_x, cy), cap_r, Stroke::new(1.2_f32, fill_col));
+            ui.painter().rect_stroke(
+                cap_rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, fill_col),
+                StrokeKind::Inside,
+            );
         }
     }
 
@@ -702,8 +712,8 @@ pub fn dcc_toggle_row(ui: &mut Ui, dark: bool, id_salt: &str, label: &str, value
         if hover_t > 0.01 {
             ui.painter().rect_filled(
                 rect,
-                CornerRadius::same(theme::CORNER_CONTROL),
-                with_alpha(p.control_hover, (hover_t * 115.0) as u8),
+                CornerRadius::ZERO,
+                with_alpha(p.control_hover, (hover_t * 105.0) as u8),
             );
         }
 
@@ -715,29 +725,31 @@ pub fn dcc_toggle_row(ui: &mut Ui, dark: bool, id_salt: &str, label: &str, value
             p.text_primary,
         );
 
-        let sw_w = 28.0;
-        let sw_h = 15.0;
+        let sw_w = 26.0;
+        let sw_h = 14.0;
         let sw_rect = Rect::from_min_size(
             Pos2::new(rect.right() - sw_w - 4.0, rect.center().y - sw_h * 0.5),
             Vec2::new(sw_w, sw_h),
         );
         let track_col = lerp_color(p.control_bg, p.accent, on_t);
-        let track_stroke = lerp_color(p.border, p.accent_hover, on_t.max(hover_t * 0.5));
-        let r_pill = CornerRadius::same(8);
-        ui.painter().rect_filled(sw_rect, r_pill, track_col);
+        let track_stroke = lerp_color(p.border, p.border_hover, on_t.max(hover_t * 0.5));
+        ui.painter().rect_filled(sw_rect, CornerRadius::ZERO, track_col);
         ui.painter()
-            .rect_stroke(sw_rect, r_pill, Stroke::new(1.0_f32, track_stroke), StrokeKind::Inside);
+            .rect_stroke(sw_rect, CornerRadius::ZERO, Stroke::new(1.0_f32, track_stroke), StrokeKind::Inside);
 
-        let knob_r = 5.2;
-        let kx0 = sw_rect.left() + sw_h * 0.5;
-        let kx1 = sw_rect.right() - sw_h * 0.5;
-        let knob_center = Pos2::new(kx0 + (kx1 - kx0) * on_t, sw_rect.center().y);
+        let knob_sz = 10.0;
+        let kx0 = sw_rect.left() + 2.0;
+        let kx1 = sw_rect.right() - 2.0 - knob_sz;
+        let knob_rect = Rect::from_min_size(
+            Pos2::new(kx0 + (kx1 - kx0) * on_t, sw_rect.center().y - knob_sz * 0.5),
+            Vec2::splat(knob_sz),
+        );
         let knob_col = lerp_color(
-            if dark { Color32::from_rgb(0xC2, 0xC7, 0xD0) } else { Color32::WHITE },
+            if dark { Color32::from_rgb(0xB8, 0xBE, 0xC8) } else { Color32::WHITE },
             Color32::WHITE,
             on_t,
         );
-        ui.painter().circle_filled(knob_center, knob_r, knob_col);
+        ui.painter().rect_filled(knob_rect, CornerRadius::ZERO, knob_col);
     }
 
     changed
@@ -756,7 +768,7 @@ pub fn dcc_search_box(
     let frame = egui::Frame::new()
         .fill(p.input_bg)
         .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(theme::CORNER_CONTROL))
+        .corner_radius(CornerRadius::ZERO)
         .inner_margin(egui::Margin::symmetric(6, 2));
 
     frame.show(ui, |ui| {
@@ -808,7 +820,7 @@ pub fn dcc_menu_item(
         let hover_t = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), MOTION_INSTANT);
         let bg = lerp_color(
             if checked {
-                with_alpha(p.selection, 165)
+                with_alpha(p.selection, 150)
             } else {
                 Color32::TRANSPARENT
             },
@@ -817,7 +829,7 @@ pub fn dcc_menu_item(
         );
         if bg.a() > 0 {
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(theme::CORNER_CONTROL), bg);
+                .rect_filled(rect, CornerRadius::ZERO, bg);
         }
 
         let fg = if checked { p.selection_text } else { p.text_primary };
@@ -846,13 +858,13 @@ pub fn paint_value_pill(ui: &mut Ui, p: &ToolPalette, text: &str, modified: bool
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     if ui.is_rect_visible(rect) {
         let bg = if modified {
-            with_alpha(p.selection, 170)
+            with_alpha(p.selection, 165)
         } else {
             with_alpha(p.input_bg, 180)
         };
         let fg = if modified { p.selection_text } else { p.text_muted };
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(3), bg);
+            .rect_filled(rect, CornerRadius::ZERO, bg);
         ui.painter().text(
             Pos2::new(rect.right() - 4.0, rect.center().y),
             Align2::RIGHT_CENTER,
@@ -887,7 +899,7 @@ pub fn dcc_list_row(
             p.selection,
             active_t,
         );
-        let r = CornerRadius::same(theme::CORNER_CONTROL);
+        let r = CornerRadius::ZERO;
         if bg.a() > 0 {
             ui.painter().rect_filled(rect, r, bg);
         }
@@ -895,7 +907,7 @@ pub fn dcc_list_row(
             ui.painter().rect_stroke(
                 rect,
                 r,
-                Stroke::new(1.0_f32, with_alpha(p.accent, (active_t * 210.0) as u8)),
+                Stroke::new(1.0_f32, with_alpha(p.border_hover, (active_t * 190.0) as u8)),
                 StrokeKind::Inside,
             );
         }
@@ -959,8 +971,8 @@ pub fn dcc_group_header(
         if hover_t > 0.01 {
             ui.painter().rect_filled(
                 rect,
-                CornerRadius::same(theme::CORNER_CONTROL),
-                with_alpha(p.control_hover, (hover_t * 125.0) as u8),
+                CornerRadius::ZERO,
+                with_alpha(p.control_hover, (hover_t * 115.0) as u8),
             );
         }
         let chev_rect = icon_rect_centered(Pos2::new(rect.left() + 10.0, rect.center().y), 11.0);
@@ -988,4 +1000,182 @@ pub fn dcc_group_header(
         }
     }
     open_t
+}
+
+/// Precision DCC context menu row with optional leading icon, label, optional right-aligned
+/// shortcut hint or checkmark, and clean disabled state.
+#[allow(clippy::too_many_arguments)]
+pub fn dcc_context_menu_item(
+    ui: &mut Ui,
+    dark: bool,
+    id_salt: impl std::hash::Hash,
+    icon: Option<Icon>,
+    label: &str,
+    shortcut: &str,
+    checked: bool,
+    enabled: bool,
+) -> Response {
+    let p = theme::palette(dark);
+    let width = ui.available_width().max(180.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 25.0), sense);
+    let resp = if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+
+    if ui.is_rect_visible(rect) {
+        let id = ui.make_persistent_id(id_salt);
+        let hover_t = ui
+            .ctx()
+            .animate_bool_with_time(id.with("h"), enabled && resp.hovered(), MOTION_INSTANT);
+        let bg = if enabled {
+            lerp_color(
+                if checked {
+                    with_alpha(p.selection, 130)
+                } else {
+                    Color32::TRANSPARENT
+                },
+                p.control_hover,
+                hover_t,
+            )
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg.a() > 0 {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, bg);
+        }
+
+        let fg = if !enabled {
+            with_alpha(p.text_muted, 115)
+        } else if checked {
+            p.selection_text
+        } else {
+            p.text_primary
+        };
+
+        if let Some(ic) = icon {
+            let ic_rect = icon_rect_centered(Pos2::new(rect.left() + 14.0, rect.center().y), 13.0);
+            paint_icon(ui.painter(), ic_rect, ic, fg);
+        }
+
+        let mut right_edge = rect.right() - 8.0;
+        if checked {
+            let ck_rect = icon_rect_centered(Pos2::new(right_edge - 6.0, rect.center().y), 12.0);
+            paint_icon(
+                ui.painter(),
+                ck_rect,
+                Icon::Check,
+                if enabled { p.accent } else { fg },
+            );
+            right_edge -= 18.0;
+        }
+        if !shortcut.is_empty() {
+            let sc_col = if enabled {
+                p.text_muted
+            } else {
+                with_alpha(p.text_muted, 100)
+            };
+            let sc_galley = ui
+                .painter()
+                .layout_no_wrap(shortcut.to_owned(), FontId::monospace(10.0), sc_col);
+            let sc_w = sc_galley.size().x;
+            ui.painter().galley(
+                Pos2::new(right_edge - sc_w, rect.center().y - sc_galley.size().y * 0.5),
+                sc_galley,
+                sc_col,
+            );
+            right_edge -= sc_w + 8.0;
+        }
+
+        let text_left = rect.left() + 28.0;
+        let text_clip = Rect::from_min_max(
+            Pos2::new(text_left, rect.top()),
+            Pos2::new(right_edge.max(text_left + 20.0), rect.bottom()),
+        );
+        ui.painter().with_clip_rect(text_clip).text(
+            Pos2::new(text_left, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(11.5),
+            fg,
+        );
+    }
+
+    resp
+}
+
+/// Hairline horizontal separator for context menus.
+pub fn dcc_menu_separator(ui: &mut Ui, dark: bool) {
+    let p = theme::palette(dark);
+    let w = ui.available_width().max(120.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 7.0), Sense::hover());
+    let y = rect.center().y.round() + 0.5;
+    ui.painter().line_segment(
+        [Pos2::new(rect.left() + 6.0, y), Pos2::new(rect.right() - 6.0, y)],
+        Stroke::new(1.0_f32, p.divider),
+    );
+}
+
+/// Compact key-value metadata row used in the Inspector Window's Info tab.
+pub fn info_kv_row(ui: &mut Ui, dark: bool, label: &str, value: &str, mono: bool) {
+    let p = theme::palette(dark);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).size(11.0).color(p.text_muted));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut rt = egui::RichText::new(value).size(11.0).color(p.text_primary);
+            if mono {
+                rt = rt.monospace();
+            }
+            ui.add(egui::Label::new(rt).truncate());
+        });
+    });
+}
+
+/// Recessed selectable path field with inline one-click copy icon button.
+/// Returns `true` when the copy button is clicked.
+pub fn info_path_box(
+    ui: &mut Ui,
+    dark: bool,
+    id_salt: &str,
+    path_str: &str,
+    copy_tip: &str,
+) -> bool {
+    let p = theme::palette(dark);
+    let mut copy_clicked = false;
+    egui::Frame::new()
+        .fill(p.input_bg)
+        .stroke(Stroke::new(1.0_f32, p.divider))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(egui::Margin::symmetric(6, 4))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let text_w = (ui.available_width() - 24.0).max(60.0);
+                ui.allocate_ui(Vec2::new(text_w, 16.0), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(path_str)
+                                .monospace()
+                                .size(10.5)
+                                .color(p.text_primary),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(ui, dark, id_salt, Icon::Copy, false, 20.0)
+                        .on_hover_text(copy_tip)
+                        .clicked()
+                    {
+                        copy_clicked = true;
+                    }
+                });
+            });
+        });
+    copy_clicked
 }
