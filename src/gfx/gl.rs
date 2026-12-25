@@ -6,7 +6,7 @@ use glutin::config::{ConfigTemplateBuilder, GlConfig};
 use glutin::context::{
     ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext, Version,
 };
-use glutin::display::{GetGlDisplay, GlDisplay};
+use glutin::display::GlDisplay;
 use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use p2l_runtime::ffi;
 use p2l_runtime::gpu::{GpuDevice, GpuRenderTarget};
@@ -131,7 +131,9 @@ impl GlRenderer {
         let display = unsafe {
             glutin::display::Display::new(
                 raw_display,
-                glutin::display::DisplayApiPreference::EglThenGlx,
+                glutin::display::DisplayApiPreference::EglThenGlx(Box::new(
+                    winit::platform::x11::register_xlib_error_hook,
+                )),
             )
             .map_err(|e| format!("glutin Display::new failed: {e}"))?
         };

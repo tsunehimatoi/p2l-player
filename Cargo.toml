@@ -59,7 +59,6 @@ objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSEvent", 
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 glutin = "0.32"
-glutin-winit = "0.5"
 glow = "0.16"
 egui_glow = { version = "0.31", default-features = false }
 
