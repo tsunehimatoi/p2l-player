@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p2l-player-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit-and-docs:
+    name: Compliance & Docs Audit
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: MIT & SDK compliance audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          if find . -maxdepth 4 -iname '*Live2DCubismCore*' | grep -q .; then
+            echo "::error::Forbidden Cubism SDK binary detected!"
+            exit 1
+          fi
+          test -f LICENSE
+          grep -q "MIT License" LICENSE
+
+      - name: Verify README relative links
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path(".")
+          link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+          errors = []
+          for md in sorted(root.glob("README*.md")):
+              for lineno, line in enumerate(md.read_text(encoding="utf-8").splitlines(), 1):
+                  for m in link_re.finditer(line):
+                      raw = m.group(1).strip()
+                      if not raw or raw.startswith(("#", "http://", "https://", "mailto:")):
+                          continue
+                      target = (md.parent / raw.split("#", 1)[0]).resolve()
+                      if not target.exists():
+                          errors.append(f"{md.name}:{lineno}: broken link -> {raw}")
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print("All README relative links verified.")
+          PY
+
+  build-and-test:
+    name: Build & Test (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            runner: windows-latest
+          - name: Windows ARM64
+            runner: windows-11-arm
+          - name: macOS arm64
+            runner: macos-15
+          - name: macOS x86_64
+            runner: macos-15-intel
+          - name: Linux x86_64
+            runner: ubuntu-22.04
+          - name: Linux aarch64
+            runner: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux GUI/GL dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libxkbcommon-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev \
+            libgtk-3-dev
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --locked --release
+
+      - name: Smoke test & verify precompiled shaders (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = "target/release/p2l-player.exe"
+          if (-not (Test-Path $exe)) { throw "Missing release binary: $exe" }
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if ($text.IndexOf("d3dcompiler_47.dll", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw "Release binary unexpectedly references d3dcompiler_47.dll (DXBC precompilation did not run)"
+          }
+          $proc = Start-Process -FilePath $exe -ArgumentList "--help" -NoNewWindow -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "p2l-player.exe --help exited with $($proc.ExitCode)" }
+
+      - name: Smoke test (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          ./target/release/p2l-player --help >/dev/null

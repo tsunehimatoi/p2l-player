@@ -6,7 +6,6 @@ rust-version = "1.87"
 license = "MIT"
 description = "Lightweight, fast-startup cross-platform Live2D (.p2lrt & Cubism host) player with transparent desktop mode."
 repository = "https://github.com/tsunehimatoi/p2l-player"
-homepage = "https://github.com/tsunehimatoi/p2l-player"
 
 [dependencies]
 p2l-runtime = { git = "https://github.com/tsunehimatoi/psd2live.git", branch = "master", default-features = false, features = ["cubism-host"] }

@@ -137,10 +137,13 @@ fn find_rc_exe() -> Option<std::path::PathBuf> {
         return Some(PathBuf::from("rc.exe"));
     }
 
-    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("aarch64") => "arm64",
-        Ok("x86") => "x86",
-        _ => "x64",
+    // `rc.exe` runs on the build host, so prefer the host architecture before falling back.
+    let arches: &[&str] = if cfg!(target_arch = "aarch64") {
+        &["arm64", "x64", "x86"]
+    } else if cfg!(target_arch = "x86") {
+        &["x86", "x64"]
+    } else {
+        &["x64", "arm64", "x86"]
     };
 
     let mut roots = Vec::new();
@@ -160,14 +163,18 @@ fn find_rc_exe() -> Option<std::path::PathBuf> {
             .collect();
         versions.sort();
         for ver in versions.into_iter().rev() {
-            let candidate = ver.join(arch).join("rc.exe");
-            if candidate.is_file() {
-                return Some(candidate);
+            for arch in arches {
+                let candidate = ver.join(arch).join("rc.exe");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
-        let direct = bin_root.join(arch).join("rc.exe");
-        if direct.is_file() {
-            return Some(direct);
+        for arch in arches {
+            let direct = bin_root.join(arch).join("rc.exe");
+            if direct.is_file() {
+                return Some(direct);
+            }
         }
     }
     None
