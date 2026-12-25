@@ -108,7 +108,60 @@ pub fn bar_chip(
     resp
 }
 
-/// Compact square icon-only button (`24×24px`) with 80ms ease-out hover & active tint.
+/// Compact square icon-only button (`26×26px`) with 80ms ease-out hover & active tint
+/// and fixed geometry (supports `enabled = false` in-place so disabling never shifts layout).
+pub fn icon_button_ex(
+    ui: &mut Ui,
+    dark: bool,
+    id_salt: &str,
+    icon: Icon,
+    active: bool,
+    enabled: bool,
+    size: f32,
+) -> Response {
+    let p = theme::palette(dark);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), sense);
+    let resp = if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+
+    if ui.is_rect_visible(rect) {
+        let base_id = ui.make_persistent_id(id_salt);
+        let hover_t = ui
+            .ctx()
+            .animate_bool_with_time(base_id.with("h"), enabled && resp.hovered(), MOTION_INSTANT);
+        let active_t = ui
+            .ctx()
+            .animate_bool_with_time(base_id.with("a"), enabled && active, MOTION_INSTANT);
+
+        let mut bg = lerp_color(Color32::TRANSPARENT, p.control_hover, hover_t);
+        bg = lerp_color(bg, p.selection, active_t);
+        if enabled && resp.is_pointer_button_down_on() {
+            bg = lerp_color(bg, p.control_active, 0.5);
+        }
+        let border_col = lerp_color(Color32::TRANSPARENT, p.accent, active_t);
+        let fg = if !enabled {
+            with_alpha(p.text_muted, 110)
+        } else {
+            lerp_color(p.text_primary, p.selection_text, active_t)
+        };
+
+        let r = CornerRadius::same(theme::CORNER_CONTROL);
+        if bg.a() > 0 {
+            ui.painter().rect_filled(rect, r, bg);
+        }
+        if border_col.a() > 0 {
+            ui.painter()
+                .rect_stroke(rect, r, Stroke::new(1.0_f32, border_col), StrokeKind::Inside);
+        }
+        paint_icon(ui.painter(), icon_rect_centered(rect.center(), size * 0.56), icon, fg);
+    }
+    resp
+}
+
 pub fn icon_button(
     ui: &mut Ui,
     dark: bool,
@@ -117,30 +170,65 @@ pub fn icon_button(
     active: bool,
     size: f32,
 ) -> Response {
+    icon_button_ex(ui, dark, id_salt, icon, active, true, size)
+}
+
+/// Fixed-width centered monospace chip (e.g. `1.0x` playback speed) that never changes width on click.
+pub fn fixed_mono_chip(
+    ui: &mut Ui,
+    dark: bool,
+    id_salt: &str,
+    text: &str,
+    active: bool,
+    enabled: bool,
+    width: f32,
+    height: f32,
+) -> Response {
     let p = theme::palette(dark);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+    let resp = if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
 
     if ui.is_rect_visible(rect) {
         let base_id = ui.make_persistent_id(id_salt);
-        let hover_t = ui.ctx().animate_bool_with_time(base_id.with("h"), resp.hovered(), MOTION_INSTANT);
-        let active_t = ui.ctx().animate_bool_with_time(base_id.with("a"), active, MOTION_INSTANT);
+        let hover_t = ui
+            .ctx()
+            .animate_bool_with_time(base_id.with("h"), enabled && resp.hovered(), MOTION_INSTANT);
+        let active_t = ui
+            .ctx()
+            .animate_bool_with_time(base_id.with("a"), enabled && active, MOTION_INSTANT);
 
         let mut bg = lerp_color(Color32::TRANSPARENT, p.control_hover, hover_t);
         bg = lerp_color(bg, p.selection, active_t);
-        if resp.is_pointer_button_down_on() {
+        if enabled && resp.is_pointer_button_down_on() {
             bg = lerp_color(bg, p.control_active, 0.5);
         }
         let border_col = lerp_color(Color32::TRANSPARENT, p.accent, active_t);
-        let fg = lerp_color(p.text_primary, p.selection_text, active_t);
+        let fg = if !enabled {
+            with_alpha(p.text_muted, 110)
+        } else {
+            lerp_color(p.text_primary, p.selection_text, active_t)
+        };
 
         let r = CornerRadius::same(theme::CORNER_CONTROL);
-        ui.painter().rect_filled(rect, r, bg);
+        if bg.a() > 0 {
+            ui.painter().rect_filled(rect, r, bg);
+        }
         if border_col.a() > 0 {
             ui.painter()
                 .rect_stroke(rect, r, Stroke::new(1.0_f32, border_col), StrokeKind::Inside);
         }
-        paint_icon(ui.painter(), icon_rect_centered(rect.center(), size * 0.56), icon, fg);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::monospace(11.0),
+            fg,
+        );
     }
     resp
 }
@@ -410,6 +498,7 @@ pub fn dcc_param_slider(
 }
 
 /// Precision motion timeline scrubber with hover cursor preview and glowing playhead.
+/// Keeps fixed width even when `duration <= 0.0` (renders an inactive track instead of collapsing).
 pub fn dcc_timeline_scrubber(
     ui: &mut Ui,
     dark: bool,
@@ -419,9 +508,17 @@ pub fn dcc_timeline_scrubber(
     width: f32,
 ) -> Response {
     let p = theme::palette(dark);
+    let enabled = duration > 1e-4;
     let dur = duration.max(1e-4);
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click_and_drag());
-    resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, 20.0), sense);
+    if enabled {
+        resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
 
     let pad = 6.0;
     let left = rect.left() + pad;
@@ -429,7 +526,7 @@ pub fn dcc_timeline_scrubber(
     let w = right - left;
     let cy = rect.center().y;
 
-    if resp.dragged() || resp.clicked() {
+    if enabled && (resp.dragged() || resp.clicked()) {
         if let Some(pos) = resp.interact_pointer_pos() {
             let t = ((pos.x - left) / w).clamp(0.0, 1.0);
             *time = t * dur;
@@ -438,7 +535,7 @@ pub fn dcc_timeline_scrubber(
     }
 
     if ui.is_rect_visible(rect) {
-        let active = resp.hovered() || resp.dragged();
+        let active = enabled && (resp.hovered() || resp.dragged());
         let hover_t = ui.ctx().animate_bool_with_time(id.with("h"), active, MOTION_INSTANT);
 
         let track_h = 3.5 + hover_t * 1.0;
@@ -447,45 +544,49 @@ pub fn dcc_timeline_scrubber(
             Pos2::new(right, cy + track_h * 0.5),
         );
         ui.painter().rect_filled(track, CornerRadius::same(2), p.input_bg);
-        ui.painter()
-            .rect_stroke(track, CornerRadius::same(2), Stroke::new(1.0_f32, p.border), StrokeKind::Outside);
-
-        let frac = (*time / dur).clamp(0.0, 1.0);
-        let head_x = left + frac * w;
-        let fill = Rect::from_min_max(
-            Pos2::new(left, cy - track_h * 0.5),
-            Pos2::new(head_x, cy + track_h * 0.5),
+        ui.painter().rect_stroke(
+            track,
+            CornerRadius::same(2),
+            Stroke::new(1.0_f32, with_alpha(p.border, if enabled { 255 } else { 130 })),
+            StrokeKind::Outside,
         );
-        let fill_col = lerp_color(p.accent, p.accent_hover, hover_t);
-        ui.painter().rect_filled(fill, CornerRadius::same(2), fill_col);
 
-        // Hover preview tick
-        if resp.hovered() && !resp.dragged() {
-            if let Some(hp) = resp.hover_pos() {
-                let hx = hp.x.clamp(left, right);
-                ui.painter().line_segment(
-                    [Pos2::new(hx, cy - 6.0), Pos2::new(hx, cy + 6.0)],
-                    Stroke::new(1.0_f32, with_alpha(p.text_primary, 135)),
+        if enabled {
+            let frac = (*time / dur).clamp(0.0, 1.0);
+            let head_x = left + frac * w;
+            let fill = Rect::from_min_max(
+                Pos2::new(left, cy - track_h * 0.5),
+                Pos2::new(head_x, cy + track_h * 0.5),
+            );
+            let fill_col = lerp_color(p.accent, p.accent_hover, hover_t);
+            ui.painter().rect_filled(fill, CornerRadius::same(2), fill_col);
+
+            if resp.hovered() && !resp.dragged() {
+                if let Some(hp) = resp.hover_pos() {
+                    let hx = hp.x.clamp(left, right);
+                    ui.painter().line_segment(
+                        [Pos2::new(hx, cy - 6.0), Pos2::new(hx, cy + 6.0)],
+                        Stroke::new(1.0_f32, with_alpha(p.text_primary, 135)),
+                    );
+                }
+            }
+
+            let cap_r = 4.2 + hover_t * 1.2;
+            if hover_t > 0.01 {
+                ui.painter().circle_filled(
+                    Pos2::new(head_x, cy),
+                    cap_r + 3.0 * hover_t,
+                    with_alpha(p.accent, (hover_t * 60.0) as u8),
                 );
             }
-        }
-
-        // Playhead cap
-        let cap_r = 4.2 + hover_t * 1.2;
-        if hover_t > 0.01 {
             ui.painter().circle_filled(
                 Pos2::new(head_x, cy),
-                cap_r + 3.0 * hover_t,
-                with_alpha(p.accent, (hover_t * 60.0) as u8),
+                cap_r,
+                if dark { Color32::from_rgb(0xE0, 0xE6, 0xED) } else { Color32::WHITE },
             );
+            ui.painter()
+                .circle_stroke(Pos2::new(head_x, cy), cap_r, Stroke::new(1.2_f32, fill_col));
         }
-        ui.painter().circle_filled(
-            Pos2::new(head_x, cy),
-            cap_r,
-            if dark { Color32::from_rgb(0xE0, 0xE6, 0xED) } else { Color32::WHITE },
-        );
-        ui.painter()
-            .circle_stroke(Pos2::new(head_x, cy), cap_r, Stroke::new(1.2_f32, fill_col));
     }
 
     resp
@@ -571,8 +672,8 @@ pub fn dcc_search_box(ui: &mut Ui, dark: bool, text: &mut String, placeholder: &
             let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
             paint_icon(ui.painter(), ic_rect, Icon::Search, p.text_muted);
 
-            let clear_w = if text.is_empty() { 0.0 } else { 18.0 };
-            let edit_w = (ui.available_width() - clear_w).max(40.0);
+            // Always reserve the 16px clear-button slot so typing never shifts layout.
+            let edit_w = (ui.available_width() - 20.0).max(40.0);
             ui.add_sized(
                 [edit_w, 18.0],
                 egui::TextEdit::singleline(text)
@@ -583,6 +684,8 @@ pub fn dcc_search_box(ui: &mut Ui, dark: bool, text: &mut String, placeholder: &
                 if icon_button(ui, dark, "search_clear", Icon::Close, false, 16.0).clicked() {
                     text.clear();
                 }
+            } else {
+                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
             }
         });
     });

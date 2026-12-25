@@ -79,7 +79,6 @@ impl Language {
 /// All localized UI strings for one language.
 pub struct Strings {
     pub app_title: &'static str,
-    pub open: &'static str,
     pub open_tip: &'static str,
     pub open_model: &'static str,
     pub open_dialog_title: &'static str,
@@ -94,18 +93,12 @@ pub struct Strings {
     pub bg_clear: &'static str,
     pub bg_tip: &'static str,
 
-    pub fit: &'static str,
     pub fit_tip: &'static str,
-    pub topmost: &'static str,
     pub topmost_tip: &'static str,
-    pub transparent_desktop: &'static str,
     pub transparent_desktop_tip: &'static str,
     pub exit_transparent: &'static str,
-    pub panel: &'static str,
     pub panel_tip: &'static str,
-    pub hide_ui: &'static str,
     pub hide_ui_tip: &'static str,
-    pub show_ui: &'static str,
     pub close: &'static str,
 
     pub play_pause_tip: &'static str,
@@ -177,7 +170,6 @@ pub fn tr(lang: Language) -> &'static Strings {
 
 const ZH_CN: Strings = Strings {
     app_title: "p2l-player",
-    open: "打开",
     open_tip: "打开模型文件 (O)",
     open_model: "打开模型...",
     open_dialog_title: "打开 Live2D / p2lrt 模型",
@@ -192,18 +184,12 @@ const ZH_CN: Strings = Strings {
     bg_clear: "透明",
     bg_tip: "切换画布背景",
 
-    fit: "适应",
     fit_tip: "重置视图 (R)",
-    topmost: "置顶",
     topmost_tip: "窗口置顶 (T)",
-    transparent_desktop: "透明桌面",
     transparent_desktop_tip: "无边框透明桌面显示 (D)",
     exit_transparent: "退出透明",
-    panel: "面板",
     panel_tip: "展开/收起参数与动画检查器 (Tab)",
-    hide_ui: "隐藏界面",
     hide_ui_tip: "隐藏/显示悬浮控件 (H)",
-    show_ui: "显示界面",
     close: "收起",
 
     play_pause_tip: "播放 / 暂停动画 (Space)",
@@ -266,7 +252,6 @@ const ZH_CN: Strings = Strings {
 
 const EN: Strings = Strings {
     app_title: "p2l-player",
-    open: "Open",
     open_tip: "Open model file (O)",
     open_model: "Open Model...",
     open_dialog_title: "Open Live2D / p2lrt Model",
@@ -281,18 +266,12 @@ const EN: Strings = Strings {
     bg_clear: "Clear",
     bg_tip: "Cycle canvas background",
 
-    fit: "Fit",
     fit_tip: "Reset view (R)",
-    topmost: "Top",
     topmost_tip: "Always on top (T)",
-    transparent_desktop: "Transparent",
     transparent_desktop_tip: "Frameless transparent desktop mode (D)",
     exit_transparent: "Exit Transparent",
-    panel: "Inspector",
     panel_tip: "Toggle parameter & motion panel (Tab)",
-    hide_ui: "Hide UI",
     hide_ui_tip: "Toggle floating chrome (H)",
-    show_ui: "Show UI",
     close: "Close",
 
     play_pause_tip: "Play / Pause motion (Space)",
@@ -355,7 +334,6 @@ const EN: Strings = Strings {
 
 const JA: Strings = Strings {
     app_title: "p2l-player",
-    open: "開く",
     open_tip: "モデルを開く (O)",
     open_model: "モデルを開く...",
     open_dialog_title: "Live2D / p2lrt モデルを開く",
@@ -370,18 +348,12 @@ const JA: Strings = Strings {
     bg_clear: "透過",
     bg_tip: "キャンバス背景を切替",
 
-    fit: "全体表示",
     fit_tip: "視点をリセット (R)",
-    topmost: "最前面",
     topmost_tip: "常に最前面に表示 (T)",
-    transparent_desktop: "透過表示",
     transparent_desktop_tip: "フレームレス透過デスクトップ表示 (D)",
     exit_transparent: "透過を終了",
-    panel: "パネル",
     panel_tip: "パラメータ・モーションパネル切替 (Tab)",
-    hide_ui: "UI隠す",
     hide_ui_tip: "UI表示切替 (H)",
-    show_ui: "UI表示",
     close: "閉じる",
 
     play_pause_tip: "再生 / 一時停止 (Space)",
@@ -444,7 +416,6 @@ const JA: Strings = Strings {
 
 const KO: Strings = Strings {
     app_title: "p2l-player",
-    open: "열기",
     open_tip: "모델 열기 (O)",
     open_model: "모델 열기...",
     open_dialog_title: "Live2D / p2lrt 모델 열기",
@@ -459,18 +430,12 @@ const KO: Strings = Strings {
     bg_clear: "투명",
     bg_tip: "캔버스 배경 전환",
 
-    fit: "맞춤",
     fit_tip: "보기 초기화 (R)",
-    topmost: "항상 위",
     topmost_tip: "항상 위에 표시 (T)",
-    transparent_desktop: "투명 바탕",
     transparent_desktop_tip: "테두리 없는 투명 데스크톱 모드 (D)",
     exit_transparent: "투명 종료",
-    panel: "패널",
     panel_tip: "파라미터 및 모션 패널 토글 (Tab)",
-    hide_ui: "UI 숨김",
     hide_ui_tip: "UI 표시 토글 (H)",
-    show_ui: "UI 표시",
     close: "닫기",
 
     play_pause_tip: "재생 / 일시정지 (Space)",

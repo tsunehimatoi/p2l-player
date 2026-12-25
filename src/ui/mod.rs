@@ -7,6 +7,8 @@ use crate::player::{DrawerTab, PlayerState};
 use egui::{Align2, Id, Margin, Pos2, RichText, Sense, Vec2};
 use icons::Icon;
 
+const BOTTOM_DOCK_CLEARANCE: f32 = 54.0;
+
 /// Actions requested by the UI during a frame, handled by the application shell.
 #[derive(Default)]
 pub struct UiActions {
@@ -21,7 +23,7 @@ pub struct UiActions {
 pub fn build_ui(ctx: &egui::Context, state: &mut PlayerState) -> UiActions {
     let mut actions = UiActions::default();
 
-    // Minimal restore chip when UI is explicitly hidden (H).
+    // Minimal restore icon button anchored in the same bottom-center spot when UI is hidden (H).
     if state.hide_ui {
         draw_hidden_ui_chip(ctx, state);
         return actions;
@@ -35,8 +37,6 @@ pub fn build_ui(ctx: &egui::Context, state: &mut PlayerState) -> UiActions {
     };
     let drawer_t = ctx.animate_bool_with_time(Id::new("drawer_slide_t"), state.drawer_open, drawer_dur);
 
-    draw_top_bar(ctx, state, &mut actions);
-
     if state.rig.is_none() && state.loading_path.is_none() {
         draw_empty_card(ctx, state, &mut actions);
     } else if let Some(ref p) = state.loading_path {
@@ -48,10 +48,10 @@ pub fn build_ui(ctx: &egui::Context, state: &mut PlayerState) -> UiActions {
         draw_toast(ctx, state.dark_theme, &format!("{} {}...", s.loading_prefix, name));
     }
 
-    if state.rig.is_some() {
-        draw_bottom_motion_bar(ctx, state, drawer_t);
-    }
+    // Single unified bottom-centered dock with strictly static slot widths (zero jitter on any click).
+    draw_unified_bottom_dock(ctx, state, &mut actions);
 
+    // Right inspector drawer sits cleanly above the bottom dock so opening it never shifts the dock.
     if drawer_t > 0.01 {
         draw_right_drawer(ctx, state, &mut actions, drawer_t);
     }
@@ -73,10 +73,10 @@ fn draw_hidden_ui_chip(ctx: &egui::Context, state: &mut PlayerState) {
     let lift_t = ctx.animate_bool_with_time(hover_id.with("t"), last_hover, widgets::MOTION_QUICK);
 
     let resp = egui::Area::new(Id::new("restore_ui_chip"))
-        .anchor(Align2::LEFT_TOP, Vec2::new(8.0, 8.0))
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -10.0))
         .show(ctx, |ui| {
             theme::floating_bar_frame_lifted(dark, lift_t).show(ui, |ui| {
-                if widgets::bar_chip(ui, dark, "restore_ui_btn", Some(Icon::Eye), s.show_ui, false)
+                if widgets::icon_button(ui, dark, "restore_ui_btn", Icon::Eye, false, 26.0)
                     .on_hover_text(s.hide_ui_tip)
                     .clicked()
                 {
@@ -88,86 +88,208 @@ fn draw_hidden_ui_chip(ctx: &egui::Context, state: &mut PlayerState) {
     ctx.data_mut(|d| d.insert_temp(hover_id, hovered));
 }
 
-fn draw_top_bar(ctx: &egui::Context, state: &mut PlayerState, actions: &mut UiActions) {
+/// Unified bottom-centered dock merging file, playback, timeline, view, and window actions.
+///
+/// Every slot keeps a constant width and constant presence across all states and languages so
+/// clicking any button never causes siblings to shift or jump.
+fn draw_unified_bottom_dock(ctx: &egui::Context, state: &mut PlayerState, actions: &mut UiActions) {
     let s = i18n::tr(state.language);
     let dark = state.dark_theme;
     let p = theme::palette(dark);
+    let screen_w = ctx.screen_rect().width();
 
-    let lift_id = Id::new("top_bar_lift");
+    let (clips_snapshot, has_rig, model_tooltip) = match state.rig.as_ref() {
+        Some(rig) => {
+            let clips: Vec<(i32, String, f32)> = rig
+                .meta
+                .clips
+                .iter()
+                .map(|c| {
+                    let label = if c.group.is_empty() {
+                        c.name.clone()
+                    } else {
+                        format!("{} / {}", c.group, c.name)
+                    };
+                    (c.index as i32, label, c.duration)
+                })
+                .collect();
+            let tip = format!(
+                "{}\n{} ({})",
+                s.open_tip, rig.meta.display_name, rig.meta.model_kind_label
+            );
+            (clips, true, tip)
+        }
+        None => (Vec::new(), false, s.open_tip.to_string()),
+    };
+
+    let has_clips = !clips_snapshot.is_empty();
+    let active_idx = state.active_clip;
+    let active_duration = clips_snapshot
+        .iter()
+        .find(|(idx, _, _)| *idx == active_idx)
+        .map(|(_, _, d)| *d)
+        .unwrap_or(0.0);
+    let mut current_time = state.clip_time();
+    let active_label = clips_snapshot
+        .iter()
+        .find(|(idx, _, _)| *idx == active_idx)
+        .map(|(_, l, _)| l.as_str())
+        .unwrap_or(s.none);
+
+    // Responsive fixed widths determined strictly by window width (never by button clicks).
+    let compact = screen_w < 640.0;
+    let combo_w = if compact { 96.0 } else { 132.0 };
+    let scrub_w = if compact { 76.0 } else { 116.0 };
+    let time_w = 82.0;
+
+    let lift_id = Id::new("unified_dock_lift");
     let was_hovered = ctx.data(|d| d.get_temp::<bool>(lift_id).unwrap_or(false));
     let lift_t = ctx.animate_bool_with_time(lift_id.with("t"), was_hovered, widgets::MOTION_QUICK);
 
-    let area_resp = egui::Area::new(Id::new("top_floating_bar"))
-        .anchor(Align2::LEFT_TOP, Vec2::new(8.0, 8.0))
+    let area_resp = egui::Area::new(Id::new("unified_bottom_dock"))
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -10.0))
         .show(ctx, |ui| {
             theme::floating_bar_frame_lifted(dark, lift_t).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
 
-                    if widgets::bar_chip(ui, dark, "top_open", Some(Icon::FolderOpen), s.open, false)
-                        .on_hover_text(s.open_tip)
+                    // 1. Open Model (fixed 26x26)
+                    if widgets::icon_button(ui, dark, "dock_open", Icon::FolderOpen, false, 26.0)
+                        .on_hover_text(model_tooltip)
                         .clicked()
                     {
                         actions.open_model_dialog = true;
                     }
 
-                    if let Some(rig) = state.rig.as_ref() {
-                        widgets::bar_divider(ui, dark);
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(&rig.meta.display_name)
-                                .color(p.text_primary)
-                                .size(11.5)
-                                .strong(),
-                        );
-                        // Compact format badge
-                        egui::Frame::new()
-                            .fill(p.input_bg)
-                            .corner_radius(egui::CornerRadius::same(3))
-                            .inner_margin(Margin::symmetric(5, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(&rig.meta.model_kind_label)
-                                        .monospace()
-                                        .color(p.text_muted)
-                                        .size(10.0),
-                                );
+                    widgets::bar_divider(ui, dark);
+
+                    // 2. Playback & Timeline (always present at fixed widths)
+                    let play_icon = if state.playing && has_clips && active_idx >= 0 {
+                        Icon::Pause
+                    } else {
+                        Icon::Play
+                    };
+                    if widgets::icon_button_ex(
+                        ui,
+                        dark,
+                        "dock_play",
+                        play_icon,
+                        !state.playing && has_clips && active_idx >= 0,
+                        has_clips,
+                        26.0,
+                    )
+                    .on_hover_text(s.play_pause_tip)
+                    .clicked()
+                    {
+                        state.playing = !state.playing;
+                    }
+
+                    ui.add_enabled_ui(has_clips, |ui| {
+                        egui::ComboBox::from_id_salt("dock_motion_combo")
+                            .width(combo_w)
+                            .selected_text(RichText::new(active_label).size(11.5))
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(active_idx < 0, s.none).clicked() {
+                                    state.play_clip(-1);
+                                }
+                                for (idx, label, dur) in &clips_snapshot {
+                                    let text = format!("{label} ({dur:.1}s)");
+                                    if ui.selectable_label(active_idx == *idx, text).clicked() {
+                                        state.play_clip(*idx);
+                                    }
+                                }
                             });
-                        ui.add_space(1.0);
+                    });
+
+                    if widgets::dcc_timeline_scrubber(
+                        ui,
+                        dark,
+                        Id::new("dock_timeline"),
+                        &mut current_time,
+                        active_duration,
+                        scrub_w,
+                    )
+                    .changed()
+                    {
+                        state.seek_clip(current_time);
+                    }
+
+                    // Fixed-width tabular timestamp slot (never resizes)
+                    let time_str = if active_duration > 0.001 {
+                        format!("{current_time:05.2}/{active_duration:05.2}s")
+                    } else {
+                        "--.--/--.--s".to_string()
+                    };
+                    let (t_rect, _) = ui.allocate_exact_size(Vec2::new(time_w, 20.0), Sense::hover());
+                    ui.painter().text(
+                        Pos2::new(t_rect.right() - 2.0, t_rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        time_str,
+                        egui::FontId::monospace(10.5),
+                        if active_duration > 0.001 {
+                            p.text_muted
+                        } else {
+                            widgets::with_alpha(p.text_muted, 110)
+                        },
+                    );
+
+                    // Fixed-width speed chip (`38px`)
+                    let speeds = [0.5f32, 1.0, 1.5, 2.0];
+                    let speed_label = format!("{:.1}x", state.playback_speed);
+                    if widgets::fixed_mono_chip(
+                        ui,
+                        dark,
+                        "dock_speed",
+                        &speed_label,
+                        (state.playback_speed - 1.0).abs() > 0.05,
+                        has_rig,
+                        38.0,
+                        26.0,
+                    )
+                    .on_hover_text(s.speed_tip)
+                    .clicked()
+                    {
+                        let next = speeds
+                            .iter()
+                            .copied()
+                            .find(|&sp| sp > state.playback_speed + 0.05)
+                            .unwrap_or(speeds[0]);
+                        state.playback_speed = next;
                     }
 
                     widgets::bar_divider(ui, dark);
 
-                    if !state.transparent_desktop {
-                        if widgets::bar_chip(
-                            ui,
-                            dark,
-                            "top_bg",
-                            Some(Icon::Backdrop),
-                            state.background.label(state.language),
-                            false,
-                        )
-                        .on_hover_text(s.bg_tip)
-                        .clicked()
-                        {
-                            state.background = state.background.next_opaque();
-                        }
+                    // 3. View & Window controls (all fixed 26x26 icon buttons, always present in exact order)
+                    let bg_tip = format!("{} ({})", s.bg_tip, state.background.label(state.language));
+                    if widgets::icon_button_ex(
+                        ui,
+                        dark,
+                        "dock_bg",
+                        Icon::Backdrop,
+                        false,
+                        !state.transparent_desktop,
+                        26.0,
+                    )
+                    .on_hover_text(bg_tip)
+                    .clicked()
+                    {
+                        state.background = state.background.next_opaque();
                     }
 
-                    if widgets::bar_chip(ui, dark, "top_fit", Some(Icon::Fit), s.fit, false)
+                    if widgets::icon_button_ex(ui, dark, "dock_fit", Icon::Fit, false, has_rig, 26.0)
                         .on_hover_text(s.fit_tip)
                         .clicked()
                     {
                         actions.reset_camera = true;
                     }
 
-                    if widgets::bar_chip(
+                    if widgets::icon_button(
                         ui,
                         dark,
-                        "top_pin",
-                        Some(Icon::Pin(state.always_on_top)),
-                        s.topmost,
+                        "dock_pin",
+                        Icon::Pin(state.always_on_top),
                         state.always_on_top,
+                        26.0,
                     )
                     .on_hover_text(s.topmost_tip)
                     .clicked()
@@ -175,43 +297,41 @@ fn draw_top_bar(ctx: &egui::Context, state: &mut PlayerState, actions: &mut UiAc
                         actions.toggle_always_on_top = true;
                     }
 
-                    let trans_lbl = if state.transparent_desktop {
-                        s.exit_transparent
+                    let trans_tip = if state.transparent_desktop {
+                        format!("{} (D)", s.exit_transparent)
                     } else {
-                        s.transparent_desktop
+                        s.transparent_desktop_tip.to_string()
                     };
-                    if widgets::bar_chip(
+                    if widgets::icon_button(
                         ui,
                         dark,
-                        "top_trans",
-                        Some(Icon::Transparent),
-                        trans_lbl,
+                        "dock_trans",
+                        Icon::Transparent,
                         state.transparent_desktop,
+                        26.0,
                     )
-                    .on_hover_text(s.transparent_desktop_tip)
+                    .on_hover_text(trans_tip)
                     .clicked()
                     {
                         actions.toggle_transparent_desktop = true;
                     }
 
-                    if state.transparent_desktop {
-                        if widgets::bar_chip(ui, dark, "top_hide", Some(Icon::EyeOff), s.hide_ui, false)
-                            .on_hover_text(s.hide_ui_tip)
-                            .clicked()
-                        {
-                            state.hide_ui = true;
-                        }
+                    if widgets::icon_button(ui, dark, "dock_hide", Icon::EyeOff, false, 26.0)
+                        .on_hover_text(s.hide_ui_tip)
+                        .clicked()
+                    {
+                        state.hide_ui = true;
                     }
 
                     widgets::bar_divider(ui, dark);
 
-                    if widgets::bar_chip(
+                    if widgets::icon_button(
                         ui,
                         dark,
-                        "top_panel",
-                        Some(Icon::Sliders),
-                        s.panel,
+                        "dock_panel",
+                        Icon::Sliders,
                         state.drawer_open,
+                        26.0,
                     )
                     .on_hover_text(s.panel_tip)
                     .clicked()
@@ -234,7 +354,7 @@ fn draw_empty_card(ctx: &egui::Context, state: &PlayerState, actions: &mut UiAct
     let p = theme::palette(dark);
 
     egui::Area::new(Id::new("empty_welcome_card"))
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, -18.0))
         .show(ctx, |ui| {
             theme::panel_card_frame(dark)
                 .inner_margin(Margin::symmetric(28, 22))
@@ -281,135 +401,13 @@ fn draw_empty_card(ctx: &egui::Context, state: &PlayerState, actions: &mut UiAct
         });
 }
 
-fn draw_bottom_motion_bar(ctx: &egui::Context, state: &mut PlayerState, drawer_t: f32) {
-    let Some(rig) = state.rig.as_ref() else { return };
-    if rig.meta.clips.is_empty() {
-        return;
-    }
-
-    let s = i18n::tr(state.language);
-    let dark = state.dark_theme;
-    let p = theme::palette(dark);
-
-    let clips_snapshot: Vec<(i32, String, f32)> = rig
-        .meta
-        .clips
-        .iter()
-        .map(|c| {
-            let label = if c.group.is_empty() {
-                c.name.clone()
-            } else {
-                format!("{} / {}", c.group, c.name)
-            };
-            (c.index as i32, label, c.duration)
-        })
-        .collect();
-
-    let active_idx = state.active_clip;
-    let active_duration = clips_snapshot
-        .iter()
-        .find(|(idx, _, _)| *idx == active_idx)
-        .map(|(_, _, d)| *d)
-        .unwrap_or(0.0);
-    let mut current_time = state.clip_time();
-    let active_label = clips_snapshot
-        .iter()
-        .find(|(idx, _, _)| *idx == active_idx)
-        .map(|(_, l, _)| l.as_str())
-        .unwrap_or(s.none);
-
-    let lift_id = Id::new("motion_bar_lift");
-    let was_hovered = ctx.data(|d| d.get_temp::<bool>(lift_id).unwrap_or(false));
-    let lift_t = ctx.animate_bool_with_time(lift_id.with("t"), was_hovered, widgets::MOTION_QUICK);
-
-    let offset_x = -148.0 * drawer_t;
-    let area_resp = egui::Area::new(Id::new("bottom_motion_bar"))
-        .anchor(Align2::CENTER_BOTTOM, Vec2::new(offset_x, -10.0))
-        .show(ctx, |ui| {
-            theme::floating_bar_frame_lifted(dark, lift_t).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    let play_icon = if state.playing { Icon::Pause } else { Icon::Play };
-                    if widgets::icon_button(ui, dark, "motion_play_btn", play_icon, !state.playing, 24.0)
-                        .on_hover_text(s.play_pause_tip)
-                        .clicked()
-                    {
-                        state.playing = !state.playing;
-                    }
-
-                    egui::ComboBox::from_id_salt("motion_combo")
-                        .width(152.0)
-                        .selected_text(RichText::new(active_label).size(11.5))
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_label(active_idx < 0, s.none).clicked() {
-                                state.play_clip(-1);
-                            }
-                            for (idx, label, dur) in &clips_snapshot {
-                                let text = format!("{label} ({dur:.1}s)");
-                                if ui.selectable_label(active_idx == *idx, text).clicked() {
-                                    state.play_clip(*idx);
-                                }
-                            }
-                        });
-
-                    if active_duration > 0.001 {
-                        if widgets::dcc_timeline_scrubber(
-                            ui,
-                            dark,
-                            Id::new("motion_timeline"),
-                            &mut current_time,
-                            active_duration,
-                            156.0,
-                        )
-                        .changed()
-                        {
-                            state.seek_clip(current_time);
-                        }
-                        ui.label(
-                            RichText::new(format!("{current_time:5.2}/{active_duration:4.2}s"))
-                                .monospace()
-                                .size(10.5)
-                                .color(p.text_muted),
-                        );
-                    }
-
-                    let speeds = [0.5f32, 1.0, 1.5, 2.0];
-                    let speed_label = format!("{:.1}x", state.playback_speed);
-                    if widgets::bar_chip(
-                        ui,
-                        dark,
-                        "motion_speed",
-                        None,
-                        &speed_label,
-                        (state.playback_speed - 1.0).abs() > 0.05,
-                    )
-                    .on_hover_text(s.speed_tip)
-                    .clicked()
-                    {
-                        let next = speeds
-                            .iter()
-                            .copied()
-                            .find(|&sp| sp > state.playback_speed + 0.05)
-                            .unwrap_or(speeds[0]);
-                        state.playback_speed = next;
-                    }
-                });
-            });
-        });
-
-    let hovered = ctx
-        .pointer_hover_pos()
-        .is_some_and(|pos| area_resp.response.rect.contains(pos));
-    ctx.data_mut(|d| d.insert_temp(lift_id, hovered));
-}
-
 fn draw_right_drawer(ctx: &egui::Context, state: &mut PlayerState, actions: &mut UiActions, drawer_t: f32) {
     let s = i18n::tr(state.language);
     let dark = state.dark_theme;
     let screen = ctx.screen_rect();
     let drawer_w = 292.0f32.min((screen.width() - 16.0).max(220.0));
-    let top_y = 44.0;
-    let drawer_h = (screen.height() - top_y - theme::SPACING_MARGIN).max(200.0);
+    let top_y = theme::SPACING_MARGIN + 2.0;
+    let drawer_h = (screen.height() - top_y - BOTTOM_DOCK_CLEARANCE).max(180.0);
 
     // Smooth horizontal slide-in (`Motion::Expand` = 100ms ease-out).
     let slide_offset = (1.0 - drawer_t) * (drawer_w + 16.0);
@@ -480,7 +478,7 @@ fn draw_params_tab(ui: &mut egui::Ui, state: &mut PlayerState, inner_w: f32) {
         return;
     }
 
-    // Search + Reset All row (pixel-aligned)
+    // Search + Reset All row (pixel-aligned, zero layout shift)
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         let search_w = (inner_w - 30.0).max(120.0);
@@ -871,6 +869,13 @@ fn draw_options_tab(ui: &mut egui::Ui, state: &mut PlayerState, actions: &mut Ui
                 ui.set_min_width(ui.available_width());
                 ui.label(RichText::new(s.section_runtime).color(p.text_muted).size(11.0).strong());
                 ui.add_space(3.0);
+                if let Some(rig) = state.rig.as_ref() {
+                    ui.label(
+                        RichText::new(format!("{} · {}", rig.meta.display_name, rig.meta.model_kind_label))
+                            .size(11.0)
+                            .color(p.text_primary),
+                    );
+                }
                 if !state.backend_label.is_empty() {
                     ui.label(RichText::new(&state.backend_label).size(10.5).color(p.text_muted));
                 }
@@ -938,7 +943,7 @@ fn draw_options_tab(ui: &mut egui::Ui, state: &mut PlayerState, actions: &mut Ui
 fn draw_toast(ctx: &egui::Context, dark: bool, text: &str) {
     let p = theme::palette(dark);
     egui::Area::new(Id::new("status_toast"))
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 48.0))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 12.0))
         .interactable(false)
         .show(ctx, |ui| {
             theme::floating_bar_frame(dark).show(ui, |ui| {
