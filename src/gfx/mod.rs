@@ -53,18 +53,74 @@ impl RequestedBackend {
     }
 }
 
+/// Opaque handle to an uploaded set of `p2l_gpu` texture pages owned by [`Renderer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RigTextureSetId(pub u64);
+
+/// One Live2D model draw request for the current frame (1 fullscreen item in single view,
+/// or N visible tile items in tiled grid view).
+pub struct RigDrawItem<'a> {
+    pub rig: &'a LoadedRig,
+    pub texture_set: RigTextureSetId,
+    /// Monotonic pose revision for this rig. Persistent tile render caches skip calling
+    /// `p2l_gpu_draw_rig` when `(pose_gen, dst_w, dst_h)` already matches the cached GPU texture!
+    pub pose_gen: u64,
+    /// Unclipped destination rect on the window backbuffer in physical pixels `[x, y, w, h]`.
+    pub dst_rect: [f32; 4],
+    /// Hardware clip rect in physical pixels `[left, top, right, bottom]`.
+    pub clip_rect: [i32; 4],
+    pub draw_scale: f32,
+    pub draw_offset_x: f32,
+    pub draw_offset_y: f32,
+    pub msaa_samples: u32,
+}
+
 pub struct RenderFrameParams<'a> {
     pub width: u32,
     pub height: u32,
     pub pixels_per_point: f32,
     pub background: BackgroundMode,
     pub dark_theme: bool,
-    pub rig: Option<&'a LoadedRig>,
-    pub draw_scale: f32,
-    pub draw_offset_x: f32,
-    pub draw_offset_y: f32,
+    pub rig_draws: &'a [RigDrawItem<'a>],
     pub egui_textures_delta: &'a egui::TexturesDelta,
     pub egui_primitives: &'a [egui::ClippedPrimitive],
+}
+
+/// Computes a strictly in-bounds physical viewport `[vx, vy, vw, vh]` and corresponding `ps_blit`
+/// UV parameters `[u_span, v_span, u_origin, v_origin]` for a possibly partially-scrolled tile.
+pub(crate) fn compute_clipped_blit(
+    dst_rect: [f32; 4],
+    clip_rect: [i32; 4],
+    screen_w: u32,
+    screen_h: u32,
+    u_max: f32,
+    v_max: f32,
+) -> Option<([f32; 4], [f32; 4])> {
+    let [dx, dy, dw, dh] = dst_rect;
+    if dw <= 0.5 || dh <= 0.5 || screen_w == 0 || screen_h == 0 {
+        return None;
+    }
+    let x0 = (dx.floor() as i32).max(clip_rect[0]).max(0);
+    let y0 = (dy.floor() as i32).max(clip_rect[1]).max(0);
+    let x1 = ((dx + dw).ceil() as i32)
+        .min(clip_rect[2])
+        .min(screen_w as i32);
+    let y1 = ((dy + dh).ceil() as i32)
+        .min(clip_rect[3])
+        .min(screen_h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let vx = x0 as f32;
+    let vy = y0 as f32;
+    let vw = (x1 - x0) as f32;
+    let vh = (y1 - y0) as f32;
+
+    let u0 = ((vx - dx) / dw) * u_max;
+    let v0 = ((vy - dy) / dh) * v_max;
+    let u_span = (vw / dw) * u_max;
+    let v_span = (vh / dh) * v_max;
+    Some(([vx, vy, vw, vh], [u_span, v_span, u0, v0]))
 }
 
 #[cfg(target_os = "windows")]
@@ -282,17 +338,37 @@ impl Renderer {
         self.inner.resize(width, height);
     }
 
-    pub fn upload_rig_pages(&mut self, pages: &[Option<DecodedPage>]) {
+    pub fn upload_rig_texture_set(&mut self, pages: &[Option<DecodedPage>]) -> RigTextureSetId {
         #[cfg(target_os = "windows")]
         match &mut self.inner {
-            InnerRenderer::D3d12(r) => r.upload_rig_pages(pages),
-            InnerRenderer::D3d11(r) => r.upload_rig_pages(pages),
+            InnerRenderer::D3d12(r) => r.upload_rig_texture_set(pages),
+            InnerRenderer::D3d11(r) => r.upload_rig_texture_set(pages),
         }
         #[cfg(not(target_os = "windows"))]
-        self.inner.upload_rig_pages(pages);
+        self.inner.upload_rig_texture_set(pages)
     }
 
-    pub fn render(&mut self, params: RenderFrameParams<'_>) -> Result<(), String> {
+    pub fn free_rig_texture_set(&mut self, id: RigTextureSetId) {
+        #[cfg(target_os = "windows")]
+        match &mut self.inner {
+            InnerRenderer::D3d12(r) => r.free_rig_texture_set(id),
+            InnerRenderer::D3d11(r) => r.free_rig_texture_set(id),
+        }
+        #[cfg(not(target_os = "windows"))]
+        self.inner.free_rig_texture_set(id);
+    }
+
+    pub fn release_grid_targets(&mut self) {
+        #[cfg(target_os = "windows")]
+        match &mut self.inner {
+            InnerRenderer::D3d12(r) => r.release_grid_targets(),
+            InnerRenderer::D3d11(r) => r.release_grid_targets(),
+        }
+        #[cfg(not(target_os = "windows"))]
+        self.inner.release_grid_targets();
+    }
+
+    pub fn render(&mut self, params: RenderFrameParams<'_>) -> Result<bool, String> {
         #[cfg(target_os = "windows")]
         match &mut self.inner {
             InnerRenderer::D3d12(r) => r.render(params),
@@ -330,7 +406,7 @@ pub(crate) fn egui_image_to_rgba_premul(image: &egui::ImageData) -> (u32, u32, V
 
 #[cfg(test)]
 mod tests {
-    use super::RequestedBackend;
+    use super::{compute_clipped_blit, RequestedBackend};
 
     #[test]
     fn requested_backend_parses_all_variants_case_insensitively() {
@@ -342,5 +418,35 @@ mod tests {
         assert_eq!(RequestedBackend::parse("vulkan").unwrap(), RequestedBackend::Vulkan);
         assert_eq!(RequestedBackend::parse("software").unwrap(), RequestedBackend::Software);
         assert!(RequestedBackend::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn compute_clipped_blit_handles_partial_scroll_and_culling() {
+        // Tile shifted above top clip boundary by half its height.
+        let (vp, uv) = compute_clipped_blit(
+            [100.0, -50.0, 200.0, 200.0],
+            [0, 50, 800, 600],
+            800,
+            600,
+            0.8,
+            0.8,
+        )
+        .unwrap();
+        assert_eq!(vp, [100.0, 50.0, 200.0, 100.0]);
+        assert!((uv[0] - 0.8).abs() < 1e-5);
+        assert!((uv[1] - 0.4).abs() < 1e-5);
+        assert!((uv[2] - 0.0).abs() < 1e-5);
+        assert!((uv[3] - 0.4).abs() < 1e-5);
+
+        // Fully clipped tile returns None.
+        assert!(compute_clipped_blit(
+            [100.0, -300.0, 200.0, 200.0],
+            [0, 50, 800, 600],
+            800,
+            600,
+            1.0,
+            1.0,
+        )
+        .is_none());
     }
 }

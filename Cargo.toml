@@ -29,6 +29,9 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -61,6 +64,15 @@ objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSEvent", 
 glutin = "0.32"
 glow = "0.16"
 egui_glow = { version = "0.31", default-features = false }
+
+[profile.dev.package.p2l-runtime]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.ruzstd]
+opt-level = 3
 
 [profile.release]
 lto = "fat"

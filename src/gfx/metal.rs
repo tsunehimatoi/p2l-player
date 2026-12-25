@@ -1,4 +1,4 @@
-use super::{egui_image_to_rgba_premul, RenderFrameParams};
+use super::{compute_clipped_blit, egui_image_to_rgba_premul, RenderFrameParams, RigTextureSetId};
 use crate::player::BackgroundMode;
 use crate::textures::DecodedPage;
 use objc2::rc::Retained;
@@ -14,6 +14,59 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr::{self, NonNull};
 use winit::window::Window;
+
+const FRAME_COUNT: usize = 3;
+const MAX_CACHED_TILE_TARGETS: usize = 220;
+const HARD_MAX_TILE_TARGETS: usize = 240;
+const MAX_TILE_GPU_DRAWS_PER_FRAME: usize = 3;
+
+struct UiRingBuf {
+    vb: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    vb_cap: usize,
+    ib: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    ib_cap: usize,
+}
+
+impl UiRingBuf {
+    fn new() -> Self {
+        Self {
+            vb: None,
+            vb_cap: 0,
+            ib: None,
+            ib_cap: 0,
+        }
+    }
+
+    fn ensure(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        vb_bytes: usize,
+        ib_bytes: usize,
+    ) -> bool {
+        if vb_bytes > self.vb_cap {
+            let cap = vb_bytes.next_power_of_two().max(64 * 1024);
+            self.vb = device.newBufferWithLength_options(cap, MTLResourceOptions::StorageModeShared);
+            self.vb_cap = if self.vb.is_some() { cap } else { 0 };
+        }
+        if ib_bytes > self.ib_cap {
+            let cap = ib_bytes.next_power_of_two().max(32 * 1024);
+            self.ib = device.newBufferWithLength_options(cap, MTLResourceOptions::StorageModeShared);
+            self.ib_cap = if self.ib.is_some() { cap } else { 0 };
+        }
+        self.vb.is_some() && self.ib.is_some()
+    }
+}
+
+struct CachedMetalTile {
+    target: *mut GpuRenderTarget,
+    native_tex: u64,
+    rendered_w: u32,
+    rendered_h: u32,
+    rendered_pose_gen: u64,
+    u_max: f32,
+    v_max: f32,
+    last_used_frame: u64,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -175,8 +228,14 @@ pub struct MetalRenderer {
 
     p2l_gpu: *mut GpuDevice,
     p2l_target: *mut GpuRenderTarget,
-    p2l_pages: Vec<u32>,
+    tile_cache: HashMap<RigTextureSetId, CachedMetalTile>,
+    free_tile_pool: Vec<CachedMetalTile>,
+    render_frame_seq: u64,
+    texture_sets: HashMap<RigTextureSetId, Vec<u32>>,
+    next_tex_set_id: u64,
     egui_textures: HashMap<egui::TextureId, EguiTex>,
+    ui_rings: [UiRingBuf; FRAME_COUNT],
+    ui_ring_idx: usize,
 
     width: u32,
     height: u32,
@@ -191,6 +250,11 @@ impl MetalRenderer {
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         layer.setOpaque(false);
         layer.setFramebufferOnly(true);
+        // Unlock tear-free >240 FPS + triple buffering on macOS CAMetalLayer.
+        unsafe {
+            let _: () = objc2::msg_send![&*layer, setDisplaySyncEnabled: false];
+            let _: () = objc2::msg_send![&*layer, setMaximumDrawableCount: FRAME_COUNT];
+        }
         let w = width.max(1);
         let h = height.max(1);
         layer.setDrawableSize(CGSize::new(w as f64, h as f64));
@@ -221,8 +285,14 @@ impl MetalRenderer {
             sampler: core.sampler,
             p2l_gpu: core.p2l_gpu,
             p2l_target: core.p2l_target,
-            p2l_pages: Vec::new(),
+            tile_cache: HashMap::new(),
+            free_tile_pool: Vec::new(),
+            render_frame_seq: 0,
+            texture_sets: HashMap::new(),
+            next_tex_set_id: 1,
             egui_textures: HashMap::new(),
+            ui_rings: [UiRingBuf::new(), UiRingBuf::new(), UiRingBuf::new()],
+            ui_ring_idx: 0,
             width: w,
             height: h,
             adapter_label: core.adapter_label,
@@ -240,16 +310,8 @@ impl MetalRenderer {
             .setDrawableSize(CGSize::new(self.width as f64, self.height as f64));
     }
 
-    pub fn clear_rig_pages(&mut self) {
-        for tid in self.p2l_pages.drain(..) {
-            if tid != 0 {
-                unsafe { ffi::p2l_gpu_free_texture(self.p2l_gpu, tid) };
-            }
-        }
-    }
-
-    pub fn upload_rig_pages(&mut self, pages: &[Option<DecodedPage>]) {
-        self.clear_rig_pages();
+    pub fn upload_rig_texture_set(&mut self, pages: &[Option<DecodedPage>]) -> RigTextureSetId {
+        let mut tids = Vec::with_capacity(pages.len());
         for page in pages {
             let tid = match page {
                 Some(p) if p.width > 0 && p.height > 0 => unsafe {
@@ -260,13 +322,105 @@ impl MetalRenderer {
                         p.height,
                         p2l_runtime::gpu::PIXEL_BGRA8_PREMUL,
                         true,
-                        p2l_runtime::gpu::FILTER_TRILINEAR,
+                        p2l_runtime::gpu::FILTER_ANISO_4X,
                     )
                 },
                 _ => 0,
             };
-            self.p2l_pages.push(tid);
+            tids.push(tid);
         }
+        let id = RigTextureSetId(self.next_tex_set_id);
+        self.next_tex_set_id = self.next_tex_set_id.wrapping_add(1).max(1);
+        self.texture_sets.insert(id, tids);
+        id
+    }
+
+    pub fn free_rig_texture_set(&mut self, id: RigTextureSetId) {
+        if let Some(mut slot) = self.tile_cache.remove(&id) {
+            slot.rendered_pose_gen = 0;
+            slot.rendered_w = 0;
+            slot.rendered_h = 0;
+            self.free_tile_pool.push(slot);
+        }
+        if let Some(tids) = self.texture_sets.remove(&id) {
+            for tid in tids {
+                if tid != 0 {
+                    unsafe { ffi::p2l_gpu_free_texture(self.p2l_gpu, tid) };
+                }
+            }
+        }
+    }
+
+    pub fn release_grid_targets(&mut self) {
+        for (_, slot) in self.tile_cache.drain() {
+            if !slot.target.is_null() {
+                unsafe { ffi::p2l_gpu_target_destroy(self.p2l_gpu, slot.target) };
+            }
+        }
+        for slot in self.free_tile_pool.drain(..) {
+            if !slot.target.is_null() {
+                unsafe { ffi::p2l_gpu_target_destroy(self.p2l_gpu, slot.target) };
+            }
+        }
+    }
+
+    fn acquire_tile_slot(&mut self, key: RigTextureSetId, cur_frame: u64, min_cap: usize) -> Option<&mut CachedMetalTile> {
+        if self.tile_cache.contains_key(&key) {
+            let slot = self.tile_cache.get_mut(&key).unwrap();
+            slot.last_used_frame = cur_frame;
+            return Some(slot);
+        }
+        let max_slots = min_cap.max(MAX_CACHED_TILE_TARGETS).min(HARD_MAX_TILE_TARGETS);
+        let mut slot = if let Some(s) = self.free_tile_pool.pop() {
+            s
+        } else if self.tile_cache.len() >= max_slots {
+            let victim = self
+                .tile_cache
+                .iter()
+                .filter(|(_, s)| s.last_used_frame < cur_frame)
+                .min_by_key(|(_, s)| s.last_used_frame)
+                .map(|(&k, _)| k);
+            if let Some(vk) = victim {
+                let mut s = self.tile_cache.remove(&vk).unwrap();
+                s.rendered_pose_gen = 0;
+                s.rendered_w = 0;
+                s.rendered_h = 0;
+                s
+            } else {
+                let target = unsafe { ffi::p2l_gpu_target_create(self.p2l_gpu) };
+                if target.is_null() {
+                    return None;
+                }
+                CachedMetalTile {
+                    target,
+                    native_tex: 0,
+                    rendered_w: 0,
+                    rendered_h: 0,
+                    rendered_pose_gen: 0,
+                    u_max: 1.0,
+                    v_max: 1.0,
+                    last_used_frame: cur_frame,
+                }
+            }
+        } else {
+            let target = unsafe { ffi::p2l_gpu_target_create(self.p2l_gpu) };
+            if target.is_null() {
+                return None;
+            }
+            CachedMetalTile {
+                target,
+                native_tex: 0,
+                rendered_w: 0,
+                rendered_h: 0,
+                rendered_pose_gen: 0,
+                u_max: 1.0,
+                v_max: 1.0,
+                last_used_frame: cur_frame,
+            }
+        };
+        slot.last_used_frame = cur_frame;
+        self.tile_cache.insert(key, slot);
+        self.tile_cache.get_mut(&key)
     }
 
     fn sync_egui_textures(&mut self, delta: &egui::TexturesDelta) {
@@ -351,7 +505,7 @@ impl MetalRenderer {
         }
     }
 
-    pub fn render(&mut self, params: RenderFrameParams<'_>) -> Result<(), String> {
+    pub fn render(&mut self, params: RenderFrameParams<'_>) -> Result<bool, String> {
         let w = params.width.max(1);
         let h = params.height.max(1);
         if w != self.width || h != self.height {
@@ -360,9 +514,26 @@ impl MetalRenderer {
 
         self.sync_egui_textures(params.egui_textures_delta);
 
-        // 1. Render rig via p2l_gpu into its own zero-copy Metal texture.
-        let mut rig_quad: Option<(f32, f32, u64)> = None;
-        if let Some(rig) = params.rig {
+        // 1. Render dirty/new rig(s) via p2l_gpu into persistent cached zero-copy Metal targets.
+        struct BlitJob {
+            native_tex: u64,
+            viewport: [f32; 4],
+            uv_params: [f32; 4],
+        }
+        let mut blit_jobs: Vec<BlitJob> = Vec::with_capacity(params.rig_draws.len());
+        let mut has_pending_tile_rerender = false;
+        let is_single_fullscreen = params.rig_draws.len() == 1
+            && params.rig_draws[0].dst_rect[0] == 0.0
+            && params.rig_draws[0].dst_rect[1] == 0.0
+            && (params.rig_draws[0].dst_rect[2] - self.width as f32).abs() < 0.5
+            && (params.rig_draws[0].dst_rect[3] - self.height as f32).abs() < 0.5;
+
+        if is_single_fullscreen {
+            let item = &params.rig_draws[0];
+            let pages = self
+                .texture_sets
+                .get(&item.texture_set)
+                .map_or(&[][..], |v| v.as_slice());
             let mut native_tex = 0u64;
             let mut cap_w = 0u32;
             let mut cap_h = 0u32;
@@ -373,7 +544,7 @@ impl MetalRenderer {
                     self.p2l_target,
                     self.width,
                     self.height,
-                    4,
+                    item.msaa_samples.max(1),
                     1,
                     &mut native_tex,
                     &mut cap_w,
@@ -386,32 +557,151 @@ impl MetalRenderer {
                     ffi::p2l_gpu_draw_rig(
                         self.p2l_gpu,
                         self.p2l_target,
-                        rig.raw(),
-                        self.p2l_pages.as_ptr(),
-                        self.p2l_pages.len() as u32,
+                        item.rig.raw(),
+                        pages.as_ptr(),
+                        pages.len() as u32,
                         self.width,
                         self.height,
-                        params.draw_scale,
-                        params.draw_offset_x,
-                        params.draw_offset_y,
+                        item.draw_scale,
+                        item.draw_offset_x,
+                        item.draw_offset_y,
                     )
                 };
                 if drawn {
-                    rig_quad = Some((
-                        self.width as f32 / cap_w as f32,
-                        self.height as f32 / cap_h as f32,
-                        native_tex,
-                    ));
+                    let u_max = self.width as f32 / cap_w as f32;
+                    let v_max = self.height as f32 / cap_h as f32;
+                    if let Some((viewport, uv_params)) = compute_clipped_blit(
+                        item.dst_rect,
+                        item.clip_rect,
+                        self.width,
+                        self.height,
+                        u_max,
+                        v_max,
+                    ) {
+                        blit_jobs.push(BlitJob {
+                            native_tex,
+                            viewport,
+                            uv_params,
+                        });
+                    }
+                }
+            }
+        } else if !params.rig_draws.is_empty() {
+            self.render_frame_seq = self.render_frame_seq.wrapping_add(1);
+            let cur_frame = self.render_frame_seq;
+            let min_cap = params.rig_draws.len() + 16;
+            for item in params.rig_draws {
+                if let Some(slot) = self.tile_cache.get_mut(&item.texture_set) {
+                    slot.last_used_frame = cur_frame;
+                }
+            }
+            let mut gpu_draws = 0usize;
+            for item in params.rig_draws {
+                let tw = item.dst_rect[2].round().max(1.0) as u32;
+                let th = item.dst_rect[3].round().max(1.0) as u32;
+                let (needs_first, needs_update) = match self.tile_cache.get(&item.texture_set) {
+                    None => (true, true),
+                    Some(s) if s.rendered_pose_gen == 0 || s.native_tex == 0 => (true, true),
+                    Some(s) => (
+                        false,
+                        s.rendered_pose_gen != item.pose_gen
+                            || s.rendered_w != tw
+                            || s.rendered_h != th,
+                    ),
+                };
+                let do_draw = if needs_update && gpu_draws < MAX_TILE_GPU_DRAWS_PER_FRAME {
+                    true
+                } else {
+                    if needs_update {
+                        has_pending_tile_rerender = true;
+                    }
+                    false
+                };
+                if do_draw {
+                    let Some(slot_ref) = self.acquire_tile_slot(item.texture_set, cur_frame, min_cap) else {
+                        continue;
+                    };
+                    let target = slot_ref.target;
+                    let pages = self
+                        .texture_sets
+                        .get(&item.texture_set)
+                        .map_or(&[][..], |v| v.as_slice());
+                    let mut native_tex = 0u64;
+                    let mut cap_w = 0u32;
+                    let mut cap_h = 0u32;
+                    let mut fmt = 0i32;
+                    let ok = unsafe {
+                        ffi::p2l_gpu_target_ensure(
+                            self.p2l_gpu,
+                            target,
+                            tw,
+                            th,
+                            item.msaa_samples.max(1),
+                            1,
+                            &mut native_tex,
+                            &mut cap_w,
+                            &mut cap_h,
+                            &mut fmt,
+                        )
+                    };
+                    if ok && native_tex != 0 && cap_w > 0 && cap_h > 0 {
+                        let drawn = unsafe {
+                            ffi::p2l_gpu_draw_rig(
+                                self.p2l_gpu,
+                                target,
+                                item.rig.raw(),
+                                pages.as_ptr(),
+                                pages.len() as u32,
+                                tw,
+                                th,
+                                item.draw_scale,
+                                item.draw_offset_x,
+                                item.draw_offset_y,
+                            )
+                        };
+                        if drawn {
+                            gpu_draws += 1;
+                            if let Some(slot) = self.tile_cache.get_mut(&item.texture_set) {
+                                slot.native_tex = native_tex;
+                                slot.rendered_w = tw;
+                                slot.rendered_h = th;
+                                slot.rendered_pose_gen = item.pose_gen;
+                                slot.u_max = tw as f32 / cap_w as f32;
+                                slot.v_max = th as f32 / cap_h as f32;
+                            }
+                        }
+                    }
+                } else if needs_first {
+                    continue;
+                }
+
+                if let Some(slot) = self.tile_cache.get(&item.texture_set) {
+                    if slot.native_tex != 0 && slot.rendered_pose_gen != 0 {
+                        if let Some((viewport, uv_params)) = compute_clipped_blit(
+                            item.dst_rect,
+                            item.clip_rect,
+                            self.width,
+                            self.height,
+                            slot.u_max,
+                            slot.v_max,
+                        ) {
+                            blit_jobs.push(BlitJob {
+                                native_tex: slot.native_tex,
+                                viewport,
+                                uv_params,
+                            });
+                        }
+                    }
                 }
             }
         }
 
         // 2. Acquire next transparent CAMetalDrawable & encode composite + egui pass.
         let Some(drawable) = self.layer.nextDrawable() else {
-            return Ok(());
+            return Ok(has_pending_tile_rerender);
         };
         let Some(cmd_buf) = self.queue.commandBuffer() else {
-            return Ok(());
+            return Ok(has_pending_tile_rerender);
         };
 
         let pal = crate::ui::theme::palette(params.dark_theme);
@@ -441,7 +731,7 @@ impl MetalRenderer {
         color0.setClearColor(clear);
 
         let Some(enc) = cmd_buf.renderCommandEncoderWithDescriptor(&pass) else {
-            return Ok(());
+            return Ok(has_pending_tile_rerender);
         };
         enc.setViewport(MTLViewport {
             originX: 0.0,
@@ -470,101 +760,140 @@ impl MetalRenderer {
             }
         }
 
-        if let Some((u_max, v_max, native_tex)) = rig_quad {
-            let u = [u_max, v_max, 0.0f32, 0.0f32];
-            let tex_ref: &ProtocolObject<dyn MTLTexture> =
-                unsafe { &*(native_tex as *const ProtocolObject<dyn MTLTexture>) };
+        if !blit_jobs.is_empty() {
             enc.setRenderPipelineState(&self.pso_blit);
             unsafe {
-                enc.setFragmentBytes_length_atIndex(
-                    NonNull::new_unchecked(u.as_ptr() as *mut c_void),
-                    16,
-                    0,
-                );
-                enc.setFragmentTexture_atIndex(Some(tex_ref), 0);
                 enc.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
-                enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
             }
+            for job in &blit_jobs {
+                enc.setViewport(MTLViewport {
+                    originX: job.viewport[0] as f64,
+                    originY: job.viewport[1] as f64,
+                    width: job.viewport[2] as f64,
+                    height: job.viewport[3] as f64,
+                    znear: 0.0,
+                    zfar: 1.0,
+                });
+                let tex_ref: &ProtocolObject<dyn MTLTexture> =
+                    unsafe { &*(job.native_tex as *const ProtocolObject<dyn MTLTexture>) };
+                unsafe {
+                    enc.setFragmentBytes_length_atIndex(
+                        NonNull::new_unchecked(job.uv_params.as_ptr() as *mut c_void),
+                        16,
+                        0,
+                    );
+                    enc.setFragmentTexture_atIndex(Some(tex_ref), 0);
+                    enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+                }
+            }
+            enc.setViewport(MTLViewport {
+                originX: 0.0,
+                originY: 0.0,
+                width: self.width as f64,
+                height: self.height as f64,
+                znear: 0.0,
+                zfar: 1.0,
+            });
         }
 
         if !params.egui_primitives.is_empty() {
-            let screen_w_pts = self.width as f32 / params.pixels_per_point.max(0.5);
-            let screen_h_pts = self.height as f32 / params.pixels_per_point.max(0.5);
-            let u = [screen_w_pts, screen_h_pts, 0.0f32, 0.0f32];
-            enc.setRenderPipelineState(&self.pso_ui);
-            unsafe {
-                enc.setVertexBytes_length_atIndex(
-                    NonNull::new_unchecked(u.as_ptr() as *mut c_void),
-                    16,
-                    1,
-                );
-                enc.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
-            }
-
+            let mut total_verts = 0usize;
+            let mut total_indices = 0usize;
             for prim in params.egui_primitives {
-                let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive else {
-                    continue;
-                };
-                if mesh.vertices.is_empty() || mesh.indices.is_empty() {
-                    continue;
+                if let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive {
+                    total_verts += mesh.vertices.len();
+                    total_indices += mesh.indices.len();
                 }
-                let Some(tex) = self.egui_textures.get(&mesh.texture_id) else {
-                    continue;
-                };
-                let min_x = (prim.clip_rect.min.x * params.pixels_per_point).floor().clamp(0.0, self.width as f32) as usize;
-                let min_y = (prim.clip_rect.min.y * params.pixels_per_point).floor().clamp(0.0, self.height as f32) as usize;
-                let max_x = (prim.clip_rect.max.x * params.pixels_per_point).ceil().clamp(0.0, self.width as f32) as usize;
-                let max_y = (prim.clip_rect.max.y * params.pixels_per_point).ceil().clamp(0.0, self.height as f32) as usize;
-                if max_x <= min_x || max_y <= min_y {
-                    continue;
-                }
-                enc.setScissorRect(MTLScissorRect {
-                    x: min_x,
-                    y: min_y,
-                    width: max_x - min_x,
-                    height: max_y - min_y,
-                });
+            }
+            let vb_bytes = total_verts * std::mem::size_of::<UiVertex>();
+            let ib_bytes = total_indices * std::mem::size_of::<u32>();
+            let ring_idx = self.ui_ring_idx;
+            self.ui_ring_idx = (self.ui_ring_idx + 1) % FRAME_COUNT;
 
-                let verts: Vec<UiVertex> = mesh
-                    .vertices
-                    .iter()
-                    .map(|v| UiVertex {
-                        pos: [v.pos.x, v.pos.y],
-                        uv: [v.uv.x, v.uv.y],
-                        color: v.color.to_array(),
-                    })
-                    .collect();
-                let vb_bytes = verts.len() * std::mem::size_of::<UiVertex>();
-                let ib_bytes = mesh.indices.len() * std::mem::size_of::<u32>();
-                let Some(vb) = (unsafe {
-                    self.device.newBufferWithBytes_length_options(
-                        NonNull::new_unchecked(verts.as_ptr() as *mut c_void),
-                        vb_bytes,
-                        MTLResourceOptions::StorageModeShared,
-                    )
-                }) else {
-                    continue;
-                };
-                let Some(ib) = (unsafe {
-                    self.device.newBufferWithBytes_length_options(
-                        NonNull::new_unchecked(mesh.indices.as_ptr() as *mut c_void),
-                        ib_bytes,
-                        MTLResourceOptions::StorageModeShared,
-                    )
-                }) else {
-                    continue;
-                };
+            if total_verts > 0
+                && total_indices > 0
+                && self.ui_rings[ring_idx].ensure(&self.device, vb_bytes, ib_bytes)
+            {
+                let vb = self.ui_rings[ring_idx].vb.as_ref().unwrap().clone();
+                let ib = self.ui_rings[ring_idx].ib.as_ref().unwrap().clone();
+                let v_base = vb.contents().as_ptr() as *mut UiVertex;
+                let i_base = ib.contents().as_ptr() as *mut u32;
 
+                let screen_w_pts = self.width as f32 / params.pixels_per_point.max(0.5);
+                let screen_h_pts = self.height as f32 / params.pixels_per_point.max(0.5);
+                let u = [screen_w_pts, screen_h_pts, 0.0f32, 0.0f32];
+                enc.setRenderPipelineState(&self.pso_ui);
                 unsafe {
-                    enc.setVertexBuffer_offset_atIndex(Some(&vb), 0, 0);
-                    enc.setFragmentTexture_atIndex(Some(&tex.texture), 0);
-                    enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset(
-                        MTLPrimitiveType::Triangle,
-                        mesh.indices.len(),
-                        MTLIndexType::UInt32,
-                        &ib,
-                        0,
+                    enc.setVertexBytes_length_atIndex(
+                        NonNull::new_unchecked(u.as_ptr() as *mut c_void),
+                        16,
+                        1,
                     );
+                    enc.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
+                }
+
+                let mut v_cursor = 0usize;
+                let mut i_cursor = 0usize;
+                for prim in params.egui_primitives {
+                    let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive else {
+                        continue;
+                    };
+                    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+                        continue;
+                    }
+                    let Some(tex) = self.egui_textures.get(&mesh.texture_id) else {
+                        continue;
+                    };
+                    let min_x = (prim.clip_rect.min.x * params.pixels_per_point)
+                        .floor()
+                        .clamp(0.0, self.width as f32) as usize;
+                    let min_y = (prim.clip_rect.min.y * params.pixels_per_point)
+                        .floor()
+                        .clamp(0.0, self.height as f32) as usize;
+                    let max_x = (prim.clip_rect.max.x * params.pixels_per_point)
+                        .ceil()
+                        .clamp(0.0, self.width as f32) as usize;
+                    let max_y = (prim.clip_rect.max.y * params.pixels_per_point)
+                        .ceil()
+                        .clamp(0.0, self.height as f32) as usize;
+                    if max_x <= min_x || max_y <= min_y {
+                        continue;
+                    }
+                    let v_off_bytes = v_cursor * std::mem::size_of::<UiVertex>();
+                    let i_off_bytes = i_cursor * std::mem::size_of::<u32>();
+                    unsafe {
+                        for (k, v) in mesh.vertices.iter().enumerate() {
+                            v_base.add(v_cursor + k).write(UiVertex {
+                                pos: [v.pos.x, v.pos.y],
+                                uv: [v.uv.x, v.uv.y],
+                                color: v.color.to_array(),
+                            });
+                        }
+                        ptr::copy_nonoverlapping(
+                            mesh.indices.as_ptr(),
+                            i_base.add(i_cursor),
+                            mesh.indices.len(),
+                        );
+                    }
+                    enc.setScissorRect(MTLScissorRect {
+                        x: min_x,
+                        y: min_y,
+                        width: max_x - min_x,
+                        height: max_y - min_y,
+                    });
+                    unsafe {
+                        enc.setVertexBuffer_offset_atIndex(Some(&vb), v_off_bytes, 0);
+                        enc.setFragmentTexture_atIndex(Some(&tex.texture), 0);
+                        enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset(
+                            MTLPrimitiveType::Triangle,
+                            mesh.indices.len(),
+                            MTLIndexType::UInt32,
+                            &ib,
+                            i_off_bytes,
+                        );
+                    }
+                    v_cursor += mesh.vertices.len();
+                    i_cursor += mesh.indices.len();
                 }
             }
         }
@@ -572,13 +901,20 @@ impl MetalRenderer {
         enc.endEncoding();
         cmd_buf.presentDrawable(ProtocolObject::from_ref(&*drawable));
         cmd_buf.commit();
-        Ok(())
+        Ok(has_pending_tile_rerender)
     }
 }
 
 impl Drop for MetalRenderer {
     fn drop(&mut self) {
-        self.clear_rig_pages();
+        self.release_grid_targets();
+        for (_, tids) in self.texture_sets.drain() {
+            for tid in tids {
+                if tid != 0 {
+                    unsafe { ffi::p2l_gpu_free_texture(self.p2l_gpu, tid) };
+                }
+            }
+        }
         if !self.p2l_target.is_null() {
             unsafe { ffi::p2l_gpu_target_destroy(self.p2l_gpu, self.p2l_target) };
             self.p2l_target = ptr::null_mut();

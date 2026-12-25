@@ -1,7 +1,10 @@
-use crate::gfx::{PreinitGpu, RenderFrameParams, Renderer, RequestedBackend};
+use crate::gfx::{PreinitGpu, RenderFrameParams, Renderer, RequestedBackend, RigDrawItem};
+use crate::grid::{GridLoaderPool, GridTileLoadMsg};
 use crate::i18n;
-use crate::player::{self, LoadedRig, PlayerState};
+use crate::player::{self, LoadedRig, PlayerState, ViewMode};
+use crate::scanner::{self, ModelEntry, ScanSummary};
 use crate::ui;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,6 +25,7 @@ fn load_window_icon() -> Option<Icon> {
 #[derive(Clone, Debug)]
 pub struct LaunchConfig {
     pub initial_model: Option<PathBuf>,
+    pub start_grid: bool,
     pub start_transparent: bool,
     pub start_topmost: bool,
     pub backend: RequestedBackend,
@@ -31,6 +35,9 @@ pub enum AppEvent {
     CubismReady(u32),
     RigLoaded(PathBuf, Result<LoadedRig, String>),
     CjkFontLoaded(Vec<u8>),
+    ScanBatch { scan_gen: u64, batch: Vec<ModelEntry> },
+    ScanFinished { scan_gen: u64, summary: ScanSummary, auto_single: bool },
+    GridTileLoaded(GridTileLoadMsg),
 }
 
 #[derive(Default)]
@@ -80,9 +87,14 @@ pub struct PlayerApp {
     early: Option<EarlyStartupHandle>,
     preinit_gpu: Option<PreinitGpu>,
     requested_backend: RequestedBackend,
+    initial_grid_dir: Option<PathBuf>,
     proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+    grid_loader: Option<GridLoaderPool>,
+    pending_grid_uploads: Vec<(u64, usize, LoadedRig)>,
+    pending_grid_upload_indices: HashSet<usize>,
+    ctrl_held: bool,
     egui_ctx: egui::Context,
     egui_winit: Option<egui_winit::State>,
     state: PlayerState,
@@ -108,7 +120,14 @@ impl PlayerApp {
         preinit_gpu: PreinitGpu,
     ) -> Self {
         let mut state = PlayerState::default();
-        state.loading_path = config.initial_model;
+        let initial_grid_dir = if config.start_grid {
+            config.initial_model.clone().filter(|p| p.is_dir())
+        } else {
+            None
+        };
+        if initial_grid_dir.is_none() {
+            state.loading_path = config.initial_model;
+        }
         if config.start_topmost {
             state.always_on_top = true;
         }
@@ -131,9 +150,14 @@ impl PlayerApp {
             early: Some(early),
             preinit_gpu: Some(preinit_gpu),
             requested_backend: config.backend,
+            initial_grid_dir,
             proxy,
             window: None,
             renderer: None,
+            grid_loader: None,
+            pending_grid_uploads: Vec::new(),
+            pending_grid_upload_indices: HashSet::new(),
+            ctrl_held: false,
             egui_ctx,
             egui_winit: None,
             state,
@@ -156,20 +180,32 @@ impl PlayerApp {
             Ok(mut rig) => {
                 let t_up = Instant::now();
                 if let Some(renderer) = self.renderer.as_mut() {
+                    if let Some(old_tex) = self.state.single_tex_set.take() {
+                        renderer.free_rig_texture_set(old_tex);
+                    }
                     let pages = std::mem::take(&mut rig.pending_pages);
-                    renderer.upload_rig_pages(&pages);
+                    self.state.single_tex_set = Some(renderer.upload_rig_texture_set(&pages));
                 }
                 crate::prof::span_ms("rig_loaded:upload_rig_pages", t_up);
                 if let Some(window) = self.window.as_ref() {
                     window.set_title(&format!("p2l-player — {}", rig.meta.display_name));
                 }
                 self.state.install_rig(rig);
+                self.state.view_mode = ViewMode::Single;
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.release_grid_targets();
+                }
                 self.needs_redraw = true;
                 if let Some(w) = self.window.as_ref() {
                     w.request_redraw();
                 }
             }
             Err(err) => {
+                if path.is_dir() {
+                    self.state.loading_path = None;
+                    self.start_folder_scan(path, false);
+                    return;
+                }
                 let s = i18n::tr(self.state.language);
                 self.state.loading_path = None;
                 self.state.status_message = Some(format!(
@@ -185,6 +221,198 @@ impl PlayerApp {
                 }
             }
         }
+    }
+
+    fn ensure_grid_loader(&mut self) {
+        if self.grid_loader.is_some() {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        self.grid_loader = Some(GridLoaderPool::new(move |msg| {
+            let _ = proxy.send_event(AppEvent::GridTileLoaded(msg));
+        }));
+    }
+
+    fn start_folder_scan(&mut self, dir: PathBuf, auto_single_if_one: bool) {
+        self.ensure_grid_loader();
+        if let Some(loader) = self.grid_loader.as_ref() {
+            loader.clear();
+        }
+        self.pending_grid_uploads.clear();
+        self.pending_grid_upload_indices.clear();
+        let (scan_gen, cancel) = self.state.grid.begin_scan(dir.clone());
+        self.flush_evicted_grid_textures();
+        self.state.view_mode = ViewMode::Grid;
+        self.state.status_message = None;
+        if let Some(window) = self.window.as_ref() {
+            let name = dir
+                .file_name()
+                .map(|x| x.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dir.display().to_string());
+            window.set_title(&format!("p2l-player — {name}"));
+        }
+
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let batch_proxy = proxy.clone();
+            let summary = scanner::scan_models_recursive(&dir, &cancel, move |batch| {
+                let _ = batch_proxy.send_event(AppEvent::ScanBatch { scan_gen, batch });
+            });
+            let _ = proxy.send_event(AppEvent::ScanFinished {
+                scan_gen,
+                summary,
+                auto_single: auto_single_if_one,
+            });
+        });
+
+        self.needs_redraw = true;
+        if let Some(w) = self.window.as_ref() {
+            w.request_redraw();
+        }
+    }
+
+    fn drain_pending_grid_uploads(&mut self) {
+        if self.pending_grid_uploads.is_empty() {
+            return;
+        }
+        let cur_gen = self.state.grid.scan_gen;
+        let mut kept_visible = Vec::new();
+        let mut kept_prefetch = Vec::new();
+        for (gen, idx, rig) in self.pending_grid_uploads.drain(..) {
+            if gen != cur_gen {
+                self.pending_grid_upload_indices.remove(&idx);
+                continue;
+            }
+            if self.state.grid.is_entry_visible(idx) {
+                kept_visible.push((gen, idx, rig));
+            } else if self.state.grid.is_entry_wanted(idx) {
+                kept_prefetch.push((gen, idx, rig));
+            } else {
+                // Scrolled far past before upload started: drop without touching GPU.
+                self.pending_grid_upload_indices.remove(&idx);
+            }
+        }
+
+        // Upload visible tiles first, then prefetch tiles, within a 7ms per-frame time budget
+        // (always uploading at least 2 visible tiles so the viewport populates within 1-2 frames
+        // while keeping scroll frames buttery smooth).
+        let upload_start = Instant::now();
+        let budget = Duration::from_millis(7);
+        let mut uploaded_visible = 0usize;
+        let mut vis_iter = kept_visible.into_iter();
+        let mut pref_iter = kept_prefetch.into_iter();
+
+        if let Some(renderer) = self.renderer.as_mut() {
+            for (gen, idx, mut rig) in vis_iter.by_ref() {
+                self.pending_grid_upload_indices.remove(&idx);
+                let pages = std::mem::take(&mut rig.pending_pages);
+                let vram_bytes = crate::textures::estimate_pages_vram_bytes(&pages);
+                let tex_set = renderer.upload_rig_texture_set(&pages);
+                self.state.grid.install_loaded_tile(
+                    gen,
+                    idx,
+                    rig,
+                    tex_set,
+                    vram_bytes,
+                    self.state.blink_enabled,
+                    self.state.breath_enabled,
+                    self.state.gaze_enabled,
+                    self.state.model_opacity,
+                );
+                uploaded_visible += 1;
+                if uploaded_visible >= 2 && upload_start.elapsed() >= budget {
+                    break;
+                }
+            }
+            if upload_start.elapsed() < budget {
+                for (gen, idx, mut rig) in pref_iter.by_ref() {
+                    self.pending_grid_upload_indices.remove(&idx);
+                    let pages = std::mem::take(&mut rig.pending_pages);
+                    let vram_bytes = crate::textures::estimate_pages_vram_bytes(&pages);
+                    let tex_set = renderer.upload_rig_texture_set(&pages);
+                    self.state.grid.install_loaded_tile(
+                        gen,
+                        idx,
+                        rig,
+                        tex_set,
+                        vram_bytes,
+                        self.state.blink_enabled,
+                        self.state.breath_enabled,
+                        self.state.gaze_enabled,
+                        self.state.model_opacity,
+                    );
+                    if upload_start.elapsed() >= budget {
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.pending_grid_uploads.extend(vis_iter);
+        self.pending_grid_uploads.extend(pref_iter);
+        if !self.pending_grid_uploads.is_empty() {
+            self.needs_redraw = true;
+        }
+    }
+
+    fn flush_evicted_grid_textures(&mut self) {
+        let to_free = self.state.grid.take_pending_free_tex_sets();
+        if to_free.is_empty() {
+            return;
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            for id in to_free {
+                renderer.free_rig_texture_set(id);
+            }
+        }
+    }
+
+    fn open_folder_dialog(&mut self) {
+        let s = i18n::tr(self.state.language);
+        let picked = rfd::FileDialog::new()
+            .set_title(s.browse_folder_dialog_title)
+            .pick_folder();
+        if let Some(dir) = picked {
+            self.start_folder_scan(dir, false);
+        }
+    }
+
+    fn toggle_grid_view(&mut self) {
+        match self.state.view_mode {
+            ViewMode::Grid => {
+                self.state.view_mode = ViewMode::Single;
+                if let Some(loader) = self.grid_loader.as_ref() {
+                    loader.clear();
+                }
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.release_grid_targets();
+                }
+                if let Some(window) = self.window.as_ref() {
+                    if let Some(rig) = self.state.rig.as_ref() {
+                        window.set_title(&format!("p2l-player — {}", rig.meta.display_name));
+                    } else {
+                        window.set_title("p2l-player");
+                    }
+                }
+            }
+            ViewMode::Single => {
+                if self.state.grid.root_dir.is_some() {
+                    self.state.view_mode = ViewMode::Grid;
+                    if let (Some(window), Some(dir)) =
+                        (self.window.as_ref(), self.state.grid.root_dir.as_ref())
+                    {
+                        let name = dir
+                            .file_name()
+                            .map(|x| x.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| dir.display().to_string());
+                        window.set_title(&format!("p2l-player — {name}"));
+                    }
+                } else {
+                    self.open_folder_dialog();
+                }
+            }
+        }
+        self.needs_redraw = true;
     }
 
     fn attach_early_startup(&mut self) {
@@ -244,6 +472,7 @@ impl PlayerApp {
         if let Some(path) = picked {
             match self.state.init_cubism_core(Some(&path)) {
                 Ok(ver) => {
+                    self.state.grid.clear_failed_slots();
                     self.state.status_message = Some(format!(
                         "{} {}.{}.{} {}",
                         s.cubism_ready_prefix,
@@ -279,7 +508,14 @@ impl PlayerApp {
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
 
-        let telemetry = self.state.step(dt);
+        let mut telemetry = if self.state.view_mode == ViewMode::Single {
+            self.state.step(dt)
+        } else {
+            crate::player::FrameTelemetry {
+                settled: true,
+                next_wakeup_ms: 16,
+            }
+        };
 
         let Some(window) = self.window.clone() else { return };
         let Some(egui_winit) = self.egui_winit.as_mut() else { return };
@@ -308,33 +544,85 @@ impl PlayerApp {
             crate::prof::span_ms("frame1:egui_run_tess", t_egui);
         }
 
-        let (cw, ch) = self.state.canvas_size();
-        let margin = self.state.viewport_margin();
-        let (draw_scale, draw_offset_x, draw_offset_y) = self.state.camera.draw_transform(
-            cw,
-            ch,
-            size.width as f32,
-            size.height as f32,
-            margin,
-        );
+        // In Grid view:
+        // 1) Drain time-sliced decoded uploads prioritizing currently-visible tiles FIRST.
+        // 2) Step ONLY visible tiles (exact same-frame pixel-snapped rects -> zero scroll lag).
+        // 3) Sync multi-core worker pool with visible + predictive lookahead rows and evict LRU.
+        if self.state.view_mode == ViewMode::Grid {
+            self.drain_pending_grid_uploads();
+            let (grid_settled, to_load) = self.state.grid.tick_visible_and_evict(
+                self.state.playing,
+                self.state.playback_speed,
+                self.state.physics_enabled,
+                self.state.gaze_enabled,
+                &self.pending_grid_upload_indices,
+            );
+            if let Some(loader) = self.grid_loader.as_ref() {
+                loader.sync_requests(self.state.grid.scan_gen, &to_load);
+            }
+            self.flush_evicted_grid_textures();
+            telemetry.settled = grid_settled && self.pending_grid_uploads.is_empty();
+            telemetry.next_wakeup_ms = if telemetry.settled { 500 } else { 16 };
+        }
 
         if let Some(renderer) = self.renderer.as_mut() {
+            let rig_draws: Vec<RigDrawItem<'_>> = match self.state.view_mode {
+                ViewMode::Single => {
+                    if let (Some(rig), Some(tex_set)) =
+                        (self.state.rig.as_ref(), self.state.single_tex_set)
+                    {
+                        let (cw, ch) = self.state.canvas_size();
+                        let margin = self.state.viewport_margin();
+                        let (draw_scale, draw_offset_x, draw_offset_y) =
+                            self.state.camera.draw_transform(
+                                cw,
+                                ch,
+                                size.width as f32,
+                                size.height as f32,
+                                margin,
+                            );
+                        vec![RigDrawItem {
+                            rig,
+                            texture_set: tex_set,
+                            pose_gen: 1,
+                            dst_rect: [0.0, 0.0, size.width as f32, size.height as f32],
+                            clip_rect: [0, 0, size.width as i32, size.height as i32],
+                            draw_scale,
+                            draw_offset_x,
+                            draw_offset_y,
+                            msaa_samples: 4,
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                ViewMode::Grid => self.state.grid.collect_draw_items(),
+            };
+
             let params = RenderFrameParams {
                 width: size.width,
                 height: size.height,
                 pixels_per_point: ppp,
                 background: self.state.background,
                 dark_theme: self.state.dark_theme,
-                rig: self.state.rig.as_ref(),
-                draw_scale,
-                draw_offset_x,
-                draw_offset_y,
+                rig_draws: &rig_draws,
                 egui_textures_delta: &full_output.textures_delta,
                 egui_primitives: &primitives,
             };
-            if let Err(err) = renderer.render(params) {
-                self.state.status_message = Some(format!("Render error: {err}"));
+            match renderer.render(params) {
+                Ok(has_pending_rerenders) => {
+                    if has_pending_rerenders {
+                        self.needs_redraw = true;
+                        telemetry.settled = false;
+                    }
+                }
+                Err(err) => {
+                    self.state.status_message = Some(format!("Render error: {err}"));
+                }
             }
+            self.state.fps.record_frame();
+            self.state.fps.mark_settled(telemetry.settled);
+
             if crate::prof::enabled() {
                 static FIRST_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 static FIRST_RIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -359,6 +647,15 @@ impl PlayerApp {
         // Apply deferred UI actions outside egui pass.
         if actions.open_model_dialog {
             self.open_model_dialog();
+        }
+        if actions.open_folder_dialog {
+            self.open_folder_dialog();
+        }
+        if actions.toggle_grid_view {
+            self.toggle_grid_view();
+        }
+        if let Some(model_path) = actions.open_grid_model {
+            self.spawn_load_model(model_path);
         }
         if actions.open_cubism_dialog {
             self.open_cubism_core_dialog();
@@ -401,7 +698,7 @@ impl PlayerApp {
         if self.needs_redraw || !telemetry.settled || egui_repaint <= Duration::from_millis(2) {
             self.needs_redraw = false;
             window.request_redraw();
-            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(8)));
+            event_loop.set_control_flow(ControlFlow::Poll);
         } else {
             let mut wait = Duration::from_millis(telemetry.next_wakeup_ms.min(5000) as u64);
             if egui_repaint < wait {
@@ -501,6 +798,9 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
         self.window = Some(window.clone());
 
         self.attach_early_startup();
+        if let Some(dir) = self.initial_grid_dir.take() {
+            self.start_folder_scan(dir, false);
+        }
         // Render and present the first frame synchronously inside `resumed()` instead of waiting
         // ~12 ms for a deferred Win32 `WM_PAINT` / `RedrawRequested` round-trip.
         self.render_frame(event_loop);
@@ -511,6 +811,7 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
             AppEvent::CubismReady(ver) => {
                 if ver != 0 {
                     self.state.cubism_core_version = ver;
+                    self.state.grid.clear_failed_slots();
                 }
             }
             AppEvent::CjkFontLoaded(bytes) => {
@@ -527,6 +828,48 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
             AppEvent::RigLoaded(path, result) => {
                 self.handle_rig_loaded(path, result);
             }
+            AppEvent::ScanBatch { scan_gen, batch } => {
+                if self.state.grid.append_scan_batch(scan_gen, batch) {
+                    self.needs_redraw = true;
+                    if let Some(w) = self.window.as_ref() {
+                        w.request_redraw();
+                    }
+                }
+            }
+            AppEvent::ScanFinished {
+                scan_gen,
+                summary,
+                auto_single,
+            } => {
+                if self.state.grid.finish_scan(scan_gen, summary) {
+                    if auto_single && self.state.grid.entries.len() == 1 {
+                        let only = self.state.grid.entries[0].path.clone();
+                        self.spawn_load_model(only);
+                    }
+                    self.needs_redraw = true;
+                    if let Some(w) = self.window.as_ref() {
+                        w.request_redraw();
+                    }
+                }
+            }
+            AppEvent::GridTileLoaded(msg) => {
+                match msg.result {
+                    Ok(rig) => {
+                        if msg.scan_gen == self.state.grid.scan_gen {
+                            if self.pending_grid_upload_indices.insert(msg.entry_idx) {
+                                self.pending_grid_uploads.push((msg.scan_gen, msg.entry_idx, rig));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.state.grid.mark_tile_failed(msg.scan_gen, msg.entry_idx, err);
+                    }
+                }
+                self.needs_redraw = true;
+                if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
+                }
+            }
         }
     }
 
@@ -540,6 +883,27 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(window) = self.window.clone() else { return };
+
+        if let WindowEvent::ModifiersChanged(mods) = &event {
+            self.ctrl_held = mods.state().control_key() || mods.state().super_key();
+        }
+        // Ctrl + Wheel in Grid view steps columns (4–20) while keeping the exact same top model
+        // anchored in view, with ZERO model reload.
+        if self.state.view_mode == ViewMode::Grid && self.ctrl_held {
+            if let WindowEvent::MouseWheel { delta, .. } = &event {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => *y,
+                    MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 40.0,
+                };
+                if lines.abs() > 1e-4 {
+                    let delta_cols = if lines > 0.0 { -1 } else { 1 };
+                    self.state.grid.step_columns(delta_cols);
+                    self.needs_redraw = true;
+                    window.request_redraw();
+                    return;
+                }
+            }
+        }
 
         let egui_consumed = if let Some(ew) = self.egui_winit.as_mut() {
             let resp = ew.on_window_event(&window, &event);
@@ -562,8 +926,17 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
                 self.needs_redraw = true;
                 window.request_redraw();
             }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                // Live DPI scaling: re-render all visible models at exact new physical pixels with zero reload.
+                self.needs_redraw = true;
+                window.request_redraw();
+            }
             WindowEvent::DroppedFile(path) => {
-                self.spawn_load_model(path);
+                if path.is_dir() {
+                    self.start_folder_scan(path, true);
+                } else {
+                    self.spawn_load_model(path);
+                }
                 window.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -571,6 +944,11 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
                 let py = position.y as f32;
                 let prev = self.cursor_phys;
                 self.cursor_phys = Some((px, py));
+
+                if self.state.view_mode == ViewMode::Grid {
+                    self.needs_redraw = true;
+                    return;
+                }
 
                 let size = window.inner_size();
                 let vw = size.width.max(1) as f32;
@@ -609,7 +987,7 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
                 self.needs_redraw = true;
             }
             WindowEvent::MouseInput { state: btn_state, button, .. } => {
-                if egui_consumed {
+                if egui_consumed || self.state.view_mode == ViewMode::Grid {
                     return;
                 }
                 match (button, btn_state) {
@@ -667,7 +1045,7 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if egui_consumed {
+                if egui_consumed || self.state.view_mode == ViewMode::Grid {
                     return;
                 }
                 let lines = match delta {
@@ -709,6 +1087,8 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
                         } else if self.state.drawer_open {
                             self.state.drawer_open = false;
                             self.needs_redraw = true;
+                        } else if self.state.view_mode == ViewMode::Grid && self.state.rig.is_some() {
+                            self.toggle_grid_view();
                         }
                     }
                     Key::Character(c) => match c.to_ascii_lowercase().as_str() {
@@ -727,6 +1107,16 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
                         }
                         "o" => {
                             self.open_model_dialog();
+                        }
+                        "b" => {
+                            self.open_folder_dialog();
+                        }
+                        "g" => {
+                            self.toggle_grid_view();
+                        }
+                        "f" => {
+                            self.state.show_fps = !self.state.show_fps;
+                            self.needs_redraw = true;
                         }
                         _ => {}
                     },

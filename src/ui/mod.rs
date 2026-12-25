@@ -2,17 +2,27 @@ pub mod icons;
 pub mod theme;
 pub mod widgets;
 
+use crate::grid::{
+    compute_anchor_scroll_y, compute_grid_metrics, GridLoadFilter, GridSlot, GridSortBy,
+    VisibleTilePlacement, KIND_BIT_MOC3, KIND_BIT_MODEL3, KIND_BIT_P2LRT, KIND_BIT_QDP,
+    MAX_GRID_COLS, MIN_GRID_COLS,
+};
 use crate::i18n::{self, Language};
-use crate::player::{BackgroundMode, DrawerTab, PlayerState};
-use egui::{Align2, Id, Margin, Pos2, RichText, Sense, Vec2};
+use crate::player::{BackgroundMode, DrawerTab, PlayerState, ViewMode};
+use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use icons::Icon;
+use std::path::PathBuf;
 
 const BOTTOM_DOCK_CLEARANCE: f32 = 54.0;
+const GRID_TOP_BAR_HEIGHT: f32 = 38.0;
 
 /// Actions requested by the UI during a frame, handled by the application shell.
 #[derive(Default)]
 pub struct UiActions {
     pub open_model_dialog: bool,
+    pub open_folder_dialog: bool,
+    pub toggle_grid_view: bool,
+    pub open_grid_model: Option<PathBuf>,
     pub open_cubism_dialog: bool,
     pub select_background: Option<BackgroundMode>,
     pub toggle_transparent_desktop: bool,
@@ -41,15 +51,27 @@ pub fn build_ui(ctx: &egui::Context, state: &mut PlayerState) -> UiActions {
     };
     let drawer_t = ctx.animate_bool_with_time(Id::new("drawer_slide_t"), state.drawer_open, drawer_dur);
 
-    if state.rig.is_none() && state.loading_path.is_none() {
-        draw_empty_card(ctx, state, &mut actions);
-    } else if let Some(ref p) = state.loading_path {
-        let s = i18n::tr(state.language);
-        let name = p
-            .file_name()
-            .map(|x| x.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        draw_toast(ctx, state.dark_theme, &format!("{} {}...", s.loading_prefix, name));
+    if state.view_mode == ViewMode::Grid {
+        draw_grid_viewport(ctx, state, &mut actions);
+        draw_grid_top_bar(ctx, state, &mut actions);
+    } else {
+        state.grid.visible_placements.clear();
+        state.grid.prefetch_indices.clear();
+
+        if state.rig.is_none() && state.loading_path.is_none() {
+            draw_empty_card(ctx, state, &mut actions);
+        } else if let Some(ref p) = state.loading_path {
+            let s = i18n::tr(state.language);
+            let name = p
+                .file_name()
+                .map(|x| x.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            draw_toast(ctx, state.dark_theme, &format!("{} {}...", s.loading_prefix, name));
+        }
+
+        if state.show_fps {
+            draw_fps_pill(ctx, state);
+        }
     }
 
     // Single unified bottom-centered dock with strictly static slot widths (zero jitter on any click).
@@ -134,7 +156,7 @@ fn draw_unified_bottom_dock(ctx: &egui::Context, state: &mut PlayerState, action
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
 
-                    // 1. Open Model (fixed 26x26)
+                    // 1. Open Model & Batch Grid Browse (fixed 26x26 each)
                     if widgets::icon_button(ui, dark, "dock_open", Icon::FolderOpen, false, 26.0)
                         .on_hover_text(model_tooltip)
                         .clicked()
@@ -142,10 +164,34 @@ fn draw_unified_bottom_dock(ctx: &egui::Context, state: &mut PlayerState, action
                         actions.open_model_dialog = true;
                     }
 
+                    let grid_active = state.view_mode == ViewMode::Grid;
+                    let grid_tip = if state.grid.root_dir.is_some() {
+                        s.toggle_grid_tip
+                    } else {
+                        s.browse_folder_tip
+                    };
+                    let grid_resp = widgets::icon_button(ui, dark, "dock_grid", Icon::Grid, grid_active, 26.0)
+                        .on_hover_text(grid_tip);
+                    if grid_resp.clicked() {
+                        if state.grid.root_dir.is_some() {
+                            actions.toggle_grid_view = true;
+                        } else {
+                            actions.open_folder_dialog = true;
+                        }
+                    } else if grid_resp.secondary_clicked() {
+                        actions.open_folder_dialog = true;
+                    }
+
                     widgets::bar_divider(ui, dark);
 
                     // 2. Playback & Timeline (always present at fixed widths)
-                    let play_icon = if state.playing && has_clips && active_idx >= 0 {
+                    let play_enabled = has_clips || state.view_mode == ViewMode::Grid;
+                    let play_is_running = if state.view_mode == ViewMode::Grid {
+                        state.playing
+                    } else {
+                        state.playing && has_clips && active_idx >= 0
+                    };
+                    let play_icon = if play_is_running {
                         Icon::Pause
                     } else {
                         Icon::Play
@@ -155,8 +201,8 @@ fn draw_unified_bottom_dock(ctx: &egui::Context, state: &mut PlayerState, action
                         dark,
                         "dock_play",
                         play_icon,
-                        !state.playing && has_clips && active_idx >= 0,
-                        has_clips,
+                        !state.playing && play_enabled,
+                        play_enabled,
                         26.0,
                     )
                     .on_hover_text(s.play_pause_tip)
@@ -223,7 +269,7 @@ fn draw_unified_bottom_dock(ctx: &egui::Context, state: &mut PlayerState, action
                         "dock_speed",
                         &speed_label,
                         (state.playback_speed - 1.0).abs() > 0.05,
-                        has_rig,
+                        has_rig || state.view_mode == ViewMode::Grid,
                         38.0,
                         26.0,
                     )
@@ -360,18 +406,34 @@ fn draw_empty_card(ctx: &egui::Context, state: &PlayerState, actions: &mut UiAct
                         ui.add_space(5.0);
                         ui.label(RichText::new(s.drop_hint).color(p.text_muted).size(12.0));
                         ui.add_space(14.0);
-                        if widgets::accent_button(
-                            ui,
-                            dark,
-                            "empty_open_btn",
-                            Some(Icon::FolderOpen),
-                            s.open_model,
-                            148.0,
-                        )
-                        .clicked()
-                        {
-                            actions.open_model_dialog = true;
-                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if widgets::accent_button(
+                                ui,
+                                dark,
+                                "empty_open_btn",
+                                Some(Icon::FolderOpen),
+                                s.open_model,
+                                134.0,
+                            )
+                            .clicked()
+                            {
+                                actions.open_model_dialog = true;
+                            }
+                            if widgets::bar_chip(
+                                ui,
+                                dark,
+                                "empty_browse_btn",
+                                Some(Icon::Grid),
+                                s.browse_folder,
+                                false,
+                            )
+                            .on_hover_text(s.browse_folder_tip)
+                            .clicked()
+                            {
+                                actions.open_folder_dialog = true;
+                            }
+                        });
                         ui.add_space(12.0);
                         let core_text = if state.cubism_core_version != 0 {
                             let v = state.cubism_core_version;
@@ -866,6 +928,8 @@ fn draw_options_tab(ui: &mut egui::Ui, state: &mut PlayerState, actions: &mut Ui
                             });
                     });
                 });
+                ui.add_space(4.0);
+                widgets::dcc_toggle_row(ui, dark, "opt_fps", s.show_fps_opt, &mut state.show_fps);
             });
 
             ui.add_space(6.0);
@@ -935,6 +999,9 @@ fn draw_options_tab(ui: &mut egui::Ui, state: &mut PlayerState, actions: &mut Ui
                 ui.add_space(3.0);
                 for (k, d) in [
                     ("O", s.sc_open),
+                    ("B", s.sc_browse_folder),
+                    ("G", s.sc_toggle_grid),
+                    ("F", s.sc_fps),
                     ("Space", s.sc_play),
                     ("Tab", s.sc_panel),
                     ("D", s.sc_transparent),
@@ -974,5 +1041,783 @@ fn draw_toast(ctx: &egui::Context, dark: bool, text: &str) {
             theme::floating_bar_frame(dark).show(ui, |ui| {
                 ui.label(RichText::new(text).color(p.text_primary).size(11.5));
             });
+        });
+}
+
+fn fps_badge_text_and_color(state: &PlayerState) -> (String, Color32) {
+    let p = theme::palette(state.dark_theme);
+    if state.fps.is_idle() {
+        ("IDLE".to_string(), p.text_muted)
+    } else {
+        let fps = state.fps.fps().round() as u32;
+        let color = if fps >= 50 {
+            p.highlight
+        } else if fps >= 30 {
+            p.text_primary
+        } else {
+            Color32::from_rgb(0xE8, 0xA8, 0x4B)
+        };
+        (format!("{fps:>3} FPS"), color)
+    }
+}
+
+fn draw_fps_pill(ctx: &egui::Context, state: &PlayerState) {
+    let (text, color) = fps_badge_text_and_color(state);
+    egui::Area::new(Id::new("fps_hud_pill"))
+        .anchor(Align2::LEFT_TOP, Vec2::new(10.0, 10.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            theme::floating_bar_frame(state.dark_theme)
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(text).monospace().size(11.0).color(color));
+                });
+        });
+}
+
+fn sort_by_label(sort: GridSortBy, s: &i18n::Strings) -> &'static str {
+    match sort {
+        GridSortBy::Name => s.grid_sort_name,
+        GridSortBy::Path => s.grid_sort_path,
+        GridSortBy::Kind => s.grid_sort_kind,
+        GridSortBy::Modified => s.grid_sort_modified,
+        GridSortBy::Size => s.grid_sort_size,
+    }
+}
+
+fn load_filter_label(lf: GridLoadFilter, s: &i18n::Strings) -> &'static str {
+    match lf {
+        GridLoadFilter::All => s.grid_status_all,
+        GridLoadFilter::LoadedOnly => s.grid_status_loaded,
+        GridLoadFilter::FailedOnly => s.grid_status_failed,
+    }
+}
+
+fn draw_grid_top_bar(ctx: &egui::Context, state: &mut PlayerState, actions: &mut UiActions) {
+    let s = i18n::tr(state.language);
+    let dark = state.dark_theme;
+    let p = theme::palette(dark);
+    let screen = ctx.screen_rect();
+    let bar_w = (screen.width() - 20.0).max(260.0);
+
+    egui::Area::new(Id::new("grid_top_bar"))
+        .fixed_pos(Pos2::new(10.0, 8.0))
+        .show(ctx, |ui| {
+            theme::floating_bar_frame(dark)
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_min_width(bar_w - 16.0);
+                    ui.set_max_width(bar_w - 16.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+
+                        if widgets::bar_chip(
+                            ui,
+                            dark,
+                            "grid_pick_dir",
+                            Some(Icon::FolderOpen),
+                            s.grid_choose_folder,
+                            false,
+                        )
+                        .on_hover_text(
+                            state
+                                .grid
+                                .root_dir
+                                .as_ref()
+                                .map(|d| d.display().to_string())
+                                .unwrap_or_else(|| s.browse_folder_tip.to_string()),
+                        )
+                        .clicked()
+                        {
+                            actions.open_folder_dialog = true;
+                        }
+
+                        if state.rig.is_some() {
+                            if widgets::bar_chip(
+                                ui,
+                                dark,
+                                "grid_back_single",
+                                None,
+                                s.grid_back_single,
+                                false,
+                            )
+                            .on_hover_text(s.toggle_grid_tip)
+                            .clicked()
+                            {
+                                actions.toggle_grid_view = true;
+                            }
+                        }
+
+                        // Compact scan engine & count pill
+                        let count = state.grid.filtered.len();
+                        let total = state.grid.entries.len();
+                        let status_text = if state.grid.scanning {
+                            format!("{}… {total}", s.grid_scanning)
+                        } else {
+                            let eng = state
+                                .grid
+                                .scan_engine
+                                .map(|e| format!("{} · ", e.label()))
+                                .unwrap_or_default();
+                            if count == total {
+                                format!("{eng}{total} {}", s.grid_models_unit)
+                            } else {
+                                format!("{eng}{count}/{total} {}", s.grid_models_unit)
+                            }
+                        };
+                        ui.label(
+                            RichText::new(status_text)
+                                .monospace()
+                                .size(10.5)
+                                .color(if state.grid.scanning { p.accent } else { p.text_muted }),
+                        );
+
+                        // Right-aligned controls: FPS, 4-20 Columns dropdown, Sort, Filter popover, Search
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+
+                            if state.show_fps {
+                                let (fps_text, fps_col) = fps_badge_text_and_color(state);
+                                let vis = state.grid.visible_count();
+                                let res = state.grid.ready_count();
+                                let combined = format!("{fps_text} · {vis}/{res}");
+                                ui.label(
+                                    RichText::new(combined)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(fps_col),
+                                );
+                                widgets::bar_divider(ui, dark);
+                            }
+
+                            // 4–20 Columns selector dropdown (keeps exact model-order scroll position)
+                            let cols_text = format!("{} {}", state.grid.columns, s.grid_cols_unit);
+                            egui::ComboBox::from_id_salt("grid_cols_combo")
+                                .width(66.0)
+                                .selected_text(RichText::new(cols_text).monospace().size(11.0))
+                                .show_ui(ui, |ui| {
+                                    for c in MIN_GRID_COLS..=MAX_GRID_COLS {
+                                        let lbl = format!("{c} {}", s.grid_cols_unit);
+                                        if ui.selectable_label(state.grid.columns == c, lbl).clicked() {
+                                            state.grid.set_columns(c);
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text(s.grid_cols_tip);
+
+                            // Sort direction toggle (↑ / ↓)
+                            let dir_symbol = if state.grid.sort_desc { "↓" } else { "↑" };
+                            let dir_tip = if state.grid.sort_desc {
+                                s.grid_sort_desc_tip
+                            } else {
+                                s.grid_sort_asc_tip
+                            };
+                            if widgets::fixed_mono_chip(
+                                ui,
+                                dark,
+                                "grid_sort_dir",
+                                dir_symbol,
+                                state.grid.sort_desc,
+                                true,
+                                24.0,
+                                22.0,
+                            )
+                            .on_hover_text(dir_tip)
+                            .clicked()
+                            {
+                                state.grid.toggle_sort_dir();
+                            }
+
+                            // Sort-by selector dropdown
+                            egui::ComboBox::from_id_salt("grid_sort_combo")
+                                .width(74.0)
+                                .selected_text(
+                                    RichText::new(sort_by_label(state.grid.sort_by, s)).size(11.0),
+                                )
+                                .show_ui(ui, |ui| {
+                                    for sb in GridSortBy::ALL {
+                                        if ui
+                                            .selectable_label(
+                                                state.grid.sort_by == sb,
+                                                sort_by_label(sb, s),
+                                            )
+                                            .clicked()
+                                        {
+                                            state.grid.set_sort(sb);
+                                        }
+                                    }
+                                });
+
+                            // Detailed Filter Popover button (Format + Subfolder + Load Status)
+                            let filter_popup_id = Id::new("grid_filter_popup");
+                            let filter_open = ui.memory(|m| m.is_popup_open(filter_popup_id));
+                            let active_filters = state.grid.active_filter_count();
+                            let filter_label = if active_filters > 0 {
+                                format!("{} ({active_filters})", s.grid_filter)
+                            } else {
+                                s.grid_filter.to_string()
+                            };
+                            let filter_resp = widgets::bar_chip(
+                                ui,
+                                dark,
+                                "grid_filter_btn",
+                                Some(Icon::Sliders),
+                                &filter_label,
+                                filter_open || active_filters > 0,
+                            );
+                            if filter_resp.clicked() {
+                                ui.memory_mut(|m| m.toggle_popup(filter_popup_id));
+                            }
+
+                            egui::popup::popup_above_or_below_widget(
+                                ui,
+                                filter_popup_id,
+                                &filter_resp,
+                                egui::AboveOrBelow::Below,
+                                egui::PopupCloseBehavior::CloseOnClickOutside,
+                                |ui| {
+                                    ui.set_min_width(248.0);
+                                    ui.set_max_width(280.0);
+
+                                    // 1. Format multi-select chips
+                                    ui.label(
+                                        RichText::new(s.grid_filter_format)
+                                            .size(10.5)
+                                            .color(p.text_muted)
+                                            .strong(),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                        let kind_specs = [
+                                            ("p2lrt", KIND_BIT_P2LRT, state.grid.kind_counts[0]),
+                                            ("model3", KIND_BIT_MODEL3, state.grid.kind_counts[1]),
+                                            ("moc3", KIND_BIT_MOC3, state.grid.kind_counts[2]),
+                                            ("qdp", KIND_BIT_QDP, state.grid.kind_counts[3]),
+                                        ];
+                                        for (label, bit, cnt) in kind_specs {
+                                            let on = (state.grid.kind_mask & bit) != 0;
+                                            let chip_lbl = format!("{label} ({cnt})");
+                                            if widgets::bar_chip(
+                                                ui,
+                                                dark,
+                                                &format!("flt_kind_{label}"),
+                                                None,
+                                                &chip_lbl,
+                                                on,
+                                            )
+                                            .clicked()
+                                            {
+                                                state.grid.toggle_kind_bit(bit);
+                                            }
+                                        }
+                                    });
+
+                                    // 2. Subfolder filter dropdown
+                                    if !state.grid.top_folders.is_empty() {
+                                        ui.add_space(7.0);
+                                        ui.label(
+                                            RichText::new(s.grid_filter_folder)
+                                                .size(10.5)
+                                                .color(p.text_muted)
+                                                .strong(),
+                                        );
+                                        ui.add_space(3.0);
+                                        let selected_folder_text = state
+                                            .grid
+                                            .folder_filter
+                                            .as_deref()
+                                            .unwrap_or(s.grid_filter_all_folders);
+                                        let folders_snapshot = state.grid.top_folders.clone();
+                                        let mut next_folder = state.grid.folder_filter.clone();
+                                        egui::ComboBox::from_id_salt("grid_folder_filter_combo")
+                                            .width(236.0)
+                                            .selected_text(
+                                                RichText::new(selected_folder_text).size(11.0),
+                                            )
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_label(
+                                                        next_folder.is_none(),
+                                                        s.grid_filter_all_folders,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    next_folder = None;
+                                                }
+                                                for (folder, cnt) in &folders_snapshot {
+                                                    let active = next_folder.as_deref()
+                                                        == Some(folder.as_str());
+                                                    let lbl = format!("{folder} ({cnt})");
+                                                    if ui.selectable_label(active, lbl).clicked() {
+                                                        next_folder = Some(folder.clone());
+                                                    }
+                                                }
+                                            });
+                                        if next_folder != state.grid.folder_filter {
+                                            state.grid.set_folder_filter(next_folder);
+                                        }
+                                    }
+
+                                    // 3. Load status filter
+                                    ui.add_space(7.0);
+                                    ui.label(
+                                        RichText::new(s.grid_filter_status)
+                                            .size(10.5)
+                                            .color(p.text_muted)
+                                            .strong(),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        for lf in GridLoadFilter::ALL {
+                                            let active = state.grid.load_filter == lf;
+                                            if widgets::bar_chip(
+                                                ui,
+                                                dark,
+                                                match lf {
+                                                    GridLoadFilter::All => "flt_st_all",
+                                                    GridLoadFilter::LoadedOnly => "flt_st_ok",
+                                                    GridLoadFilter::FailedOnly => "flt_st_err",
+                                                },
+                                                None,
+                                                load_filter_label(lf, s),
+                                                active,
+                                            )
+                                            .clicked()
+                                            {
+                                                state.grid.set_load_filter(lf);
+                                            }
+                                        }
+                                    });
+
+                                    ui.add_space(7.0);
+                                    ui.separator();
+                                    ui.add_space(3.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(s.grid_search_syntax_hint)
+                                                .size(10.0)
+                                                .color(p.text_muted),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if widgets::bar_chip(
+                                                    ui,
+                                                    dark,
+                                                    "flt_reset_all",
+                                                    Some(Icon::Reset),
+                                                    s.grid_filter_reset,
+                                                    false,
+                                                )
+                                                .clicked()
+                                                {
+                                                    state.grid.reset_filters();
+                                                }
+                                            },
+                                        );
+                                    });
+                                },
+                            );
+
+                            let search_w = (ui.available_width() - 8.0).clamp(96.0, 210.0);
+                            widgets::dcc_search_box(
+                                ui,
+                                dark,
+                                &mut state.grid.search_query,
+                                s.grid_search_hint,
+                                s.clear_search_tip,
+                                search_w,
+                            );
+                        });
+                    });
+                });
+        });
+}
+
+fn draw_grid_viewport(ctx: &egui::Context, state: &mut PlayerState, actions: &mut UiActions) {
+    let s = i18n::tr(state.language);
+    let dark = state.dark_theme;
+    let p = theme::palette(dark);
+    let screen = ctx.screen_rect();
+    let ppp = ctx.pixels_per_point().max(0.5);
+
+    state.grid.refresh_filter(false);
+    state.grid.visible_placements.clear();
+    state.grid.prefetch_indices.clear();
+
+    let top = 8.0 + GRID_TOP_BAR_HEIGHT + 8.0;
+    let bottom = (screen.height() - BOTTOM_DOCK_CLEARANCE - 6.0).max(top + 80.0);
+    let left = 10.0;
+    let right = (screen.width() - 10.0).max(left + 120.0);
+    let area_rect = Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom));
+
+    if state.grid.filtered.is_empty() {
+        state.grid.rebuild_visibility_sets();
+        egui::Area::new(Id::new("grid_empty_notice"))
+            .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, -8.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                theme::floating_bar_frame(dark)
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        let msg = if state.grid.scanning {
+                            format!("{}…", s.grid_scanning)
+                        } else {
+                            s.grid_empty_dir.to_string()
+                        };
+                        ui.label(RichText::new(msg).color(p.text_muted).size(12.0));
+                    });
+            });
+        return;
+    }
+
+    let filtered_count = state.grid.filtered.len();
+    // Reserve scrollbar clearance consistently BEFORE ScrollArea so column-change scroll anchors
+    // calculate the exact `row_stride` and apply on the very first frame with zero bounce!
+    let avail_w = (area_rect.width() - 10.0).max(120.0);
+    let (cols, gap, tile_w, tile_h, total_rows) =
+        compute_grid_metrics(avail_w, state.grid.columns, filtered_count);
+    let row_stride = tile_h + gap;
+    let total_h = (total_rows as f32 * row_stride - gap).max(0.0);
+    state.grid.last_row_stride = row_stride;
+
+    let caption_h = if tile_w >= 115.0 {
+        26.0
+    } else if tile_w >= 74.0 {
+        20.0
+    } else {
+        16.0
+    };
+    let show_badge = tile_w >= 115.0;
+    let title_font_sz = if tile_w >= 115.0 {
+        11.5
+    } else if tile_w >= 74.0 {
+        10.5
+    } else {
+        9.5
+    };
+
+    egui::Area::new(Id::new("grid_scroll_viewport"))
+        .fixed_pos(area_rect.min)
+        .show(ctx, |ui| {
+            ui.set_min_size(area_rect.size());
+            ui.set_max_size(area_rect.size());
+
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt("model_grid_scroll")
+                .auto_shrink([false, false]);
+            if let Some((anchor_idx, row_frac)) = state.grid.pending_scroll_anchor.take() {
+                let target_y = compute_anchor_scroll_y(
+                    anchor_idx,
+                    row_frac,
+                    cols,
+                    row_stride,
+                    total_h,
+                    area_rect.height(),
+                );
+                scroll = scroll.vertical_scroll_offset(target_y);
+                state.grid.last_scroll_y = target_y;
+            }
+
+            scroll.show_viewport(ui, |ui, viewport| {
+                    let clip_logical = ui.clip_rect().intersect(area_rect);
+                    let clip_rect_phys = [
+                        (clip_logical.min.x * ppp).floor() as i32,
+                        (clip_logical.min.y * ppp).floor() as i32,
+                        (clip_logical.max.x * ppp).ceil() as i32,
+                        (clip_logical.max.y * ppp).ceil() as i32,
+                    ];
+
+                    // Track scroll direction for predictive directional multi-row lookahead.
+                    let scroll_delta = viewport.min.y - state.grid.last_scroll_y;
+                    if scroll_delta > 2.0 {
+                        state.grid.scroll_dir = 1;
+                    } else if scroll_delta < -2.0 {
+                        state.grid.scroll_dir = -1;
+                    }
+                    state.grid.last_scroll_y = viewport.min.y;
+
+                    let (base_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::hover());
+
+                    let first_row = ((viewport.min.y / row_stride).floor().max(0.0) as usize)
+                        .min(total_rows);
+                    let end_row = (((viewport.max.y / row_stride).ceil().max(0.0) as usize) + 1)
+                        .min(total_rows);
+
+                    // Predictive directional lookahead: scale row prefetch inversely with column
+                    // count so dense 16–20 column views stay snappy without oversubscribing VRAM.
+                    let (ahead_rows, behind_rows) = if cols >= 14 {
+                        (2usize, 1usize)
+                    } else if state.grid.has_prefetch_headroom() {
+                        (5usize, 2usize)
+                    } else {
+                        (3usize, 1usize)
+                    };
+                    let push_row = |r: usize, dst: &mut Vec<usize>| {
+                        if r >= total_rows {
+                            return;
+                        }
+                        for c in 0..cols {
+                            let pos = r * cols + c;
+                            if pos >= filtered_count {
+                                break;
+                            }
+                            dst.push(state.grid.filtered[pos]);
+                        }
+                    };
+                    if state.grid.scroll_dir >= 0 {
+                        for step in 0..ahead_rows {
+                            push_row(end_row + step, &mut state.grid.prefetch_indices);
+                        }
+                        for step in 1..=behind_rows {
+                            if first_row >= step {
+                                push_row(first_row - step, &mut state.grid.prefetch_indices);
+                            }
+                        }
+                    } else {
+                        for step in 1..=ahead_rows {
+                            if first_row >= step {
+                                push_row(first_row - step, &mut state.grid.prefetch_indices);
+                            }
+                        }
+                        for step in 0..behind_rows {
+                            push_row(end_row + step, &mut state.grid.prefetch_indices);
+                        }
+                    }
+
+                    let r_card = CornerRadius::same(theme::CORNER_PANEL);
+                    let r_caption = CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: theme::CORNER_PANEL,
+                        se: theme::CORNER_PANEL,
+                    };
+                    let caption_bg = widgets::with_alpha(p.panel_bg, if dark { 212 } else { 228 });
+
+                    // Snap helper: aligns tile edges to exact physical device pixels at any DPI
+                    // (100%/125%/150%/200%/300%) for 1:1 bit-exact GPU texel-to-pixel clarity.
+                    let snap_pt = |v: f32| (v * ppp).round() / ppp;
+
+                    for r in first_row..end_row {
+                        for c in 0..cols {
+                            let pos = r * cols + c;
+                            if pos >= filtered_count {
+                                break;
+                            }
+                            let entry_idx = state.grid.filtered[pos];
+                            let raw_min_x = base_rect.left() + c as f32 * (tile_w + gap);
+                            let raw_min_y = base_rect.top() + r as f32 * row_stride;
+                            let tile_rect = Rect::from_min_max(
+                                Pos2::new(snap_pt(raw_min_x), snap_pt(raw_min_y)),
+                                Pos2::new(snap_pt(raw_min_x + tile_w), snap_pt(raw_min_y + tile_h)),
+                            );
+                            if !tile_rect.intersects(clip_logical) {
+                                continue;
+                            }
+
+                            let split_y = snap_pt(
+                                (tile_rect.bottom() - caption_h).max(tile_rect.top() + 16.0),
+                            );
+                            let model_rect = Rect::from_min_max(
+                                tile_rect.min,
+                                Pos2::new(tile_rect.right(), split_y),
+                            );
+                            let caption_rect = Rect::from_min_max(
+                                Pos2::new(tile_rect.left(), split_y),
+                                tile_rect.max,
+                            );
+
+                            let tile_id = Id::new(("grid_tile", state.grid.scan_gen, entry_idx));
+                            let resp = ui
+                                .interact(tile_rect, tile_id, Sense::click())
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            let hovered = resp.hovered();
+                            let hover_t = ui.ctx().animate_bool_with_time(
+                                tile_id.with("h"),
+                                hovered,
+                                widgets::MOTION_INSTANT,
+                            );
+
+                            // Subtle translucent card tint ONLY on hover (model sits behind via GPU blit!).
+                            if hover_t > 0.01 {
+                                ui.painter().rect_filled(
+                                    model_rect,
+                                    CornerRadius {
+                                        nw: theme::CORNER_PANEL,
+                                        ne: theme::CORNER_PANEL,
+                                        sw: 0,
+                                        se: 0,
+                                    },
+                                    widgets::with_alpha(p.accent, (hover_t * 22.0) as u8),
+                                );
+                            }
+
+                            // Loading or failure state overlay inside model rect (zero heap allocs)
+                            let is_loading = state.grid.slot_state(entry_idx).is_none();
+                            let is_failed = matches!(
+                                state.grid.slot_state(entry_idx),
+                                Some(GridSlot::Failed(_))
+                            );
+                            if is_loading || is_failed {
+                                let label = if is_failed {
+                                    s.grid_tile_failed
+                                } else {
+                                    s.grid_tile_loading
+                                };
+                                let col = if is_failed {
+                                    Color32::from_rgb(0xE0, 0x6C, 0x75)
+                                } else {
+                                    p.text_muted
+                                };
+                                ui.painter().text(
+                                    model_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    label,
+                                    FontId::proportional(11.0),
+                                    col,
+                                );
+                            }
+
+                            // Frosted caption footer (zero per-tile String allocations)
+                            ui.painter().rect_filled(caption_rect, r_caption, caption_bg);
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(caption_rect.left() + 1.0, caption_rect.top()),
+                                    Pos2::new(caption_rect.right() - 1.0, caption_rect.top()),
+                                ],
+                                Stroke::new(1.0_f32, widgets::with_alpha(p.divider, 180)),
+                            );
+
+                            let entry = &state.grid.entries[entry_idx];
+                            let title_right = if show_badge {
+                                let badge = entry.kind.badge();
+                                let badge_w = (badge.len() as f32 * 5.8 + 8.0).max(28.0);
+                                let badge_rect = Rect::from_min_size(
+                                    Pos2::new(
+                                        caption_rect.right() - badge_w - 6.0,
+                                        caption_rect.center().y - 7.5,
+                                    ),
+                                    Vec2::new(badge_w, 15.0),
+                                );
+                                ui.painter().rect_filled(
+                                    badge_rect,
+                                    CornerRadius::same(3),
+                                    widgets::with_alpha(p.input_bg, 190),
+                                );
+                                ui.painter().text(
+                                    badge_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    badge,
+                                    FontId::monospace(9.5),
+                                    p.text_muted,
+                                );
+                                (badge_rect.left() - 5.0).max(caption_rect.left() + 18.0)
+                            } else {
+                                (caption_rect.right() - 4.0).max(caption_rect.left() + 14.0)
+                            };
+
+                            let title_pad_x = if show_badge { 7.0 } else { 4.0 };
+                            let title_clip = Rect::from_min_max(
+                                Pos2::new(caption_rect.left() + title_pad_x, caption_rect.top()),
+                                Pos2::new(title_right, caption_rect.bottom()),
+                            );
+                            ui.painter()
+                                .with_clip_rect(title_clip.intersect(clip_logical))
+                                .text(
+                                    Pos2::new(
+                                        caption_rect.left() + title_pad_x,
+                                        caption_rect.center().y,
+                                    ),
+                                    Align2::LEFT_CENTER,
+                                    &entry.display_name,
+                                    FontId::proportional(title_font_sz),
+                                    widgets::lerp_color(p.text_primary, p.selection_text, hover_t * 0.6),
+                                );
+
+                            // Crisp card border
+                            let border_col = widgets::lerp_color(p.border, p.accent, hover_t);
+                            let border_w = 1.0 + hover_t * 0.5;
+                            ui.painter().rect_stroke(
+                                tile_rect,
+                                r_card,
+                                Stroke::new(border_w, border_col),
+                                StrokeKind::Inside,
+                            );
+
+                            // Record physical rect for zero-lag GPU rendering in THIS frame.
+                            let hover_gaze = if hovered {
+                                resp.hover_pos().map(|hp| {
+                                    let gx = ((hp.x - model_rect.center().x)
+                                        / (model_rect.width() * 0.5).max(1.0))
+                                    .clamp(-1.0, 1.0);
+                                    let gy = -((hp.y - model_rect.center().y)
+                                        / (model_rect.height() * 0.5).max(1.0))
+                                    .clamp(-1.0, 1.0);
+                                    (gx, gy)
+                                })
+                            } else {
+                                None
+                            };
+                            // Record exact integer physical pixels for 1:1 HiDPI crisp GPU rendering.
+                            let px0 = (model_rect.min.x * ppp).round();
+                            let py0 = (model_rect.min.y * ppp).round();
+                            let px1 = (model_rect.max.x * ppp).round();
+                            let py1 = (model_rect.max.y * ppp).round();
+                            let phys_w = (px1 - px0).max(1.0);
+                            let phys_h = (py1 - py0).max(1.0);
+                            let model_clip_phys = [
+                                clip_rect_phys[0].max(px0 as i32),
+                                clip_rect_phys[1].max(py0 as i32),
+                                clip_rect_phys[2].min(px1 as i32),
+                                clip_rect_phys[3].min(py1 as i32),
+                            ];
+                            state.grid.visible_placements.push(VisibleTilePlacement {
+                                entry_idx,
+                                dst_rect_phys: [px0, py0, phys_w, phys_h],
+                                clip_rect_phys: model_clip_phys,
+                                hover_gaze,
+                            });
+
+                            if resp.clicked() {
+                                actions.open_grid_model = Some(entry.path.clone());
+                            }
+                            // Only format tooltip when hovered (zero heap allocs for non-hovered tiles).
+                            if hovered {
+                                let err_msg = match state.grid.slot_state(entry_idx) {
+                                    Some(GridSlot::Failed(err)) => Some(err.as_str()),
+                                    _ => None,
+                                };
+                                let tip_text = match err_msg {
+                                    Some(err) => format!(
+                                        "{} [{}]\n{}\n{}: {err}",
+                                        entry.display_name,
+                                        entry.kind.badge(),
+                                        entry.rel_dir,
+                                        s.grid_tile_failed
+                                    ),
+                                    None if entry.rel_dir.is_empty() => format!(
+                                        "{} [{}]\n{}",
+                                        entry.display_name,
+                                        entry.kind.badge(),
+                                        s.grid_click_open_tip
+                                    ),
+                                    None => format!(
+                                        "{} [{}]\n{}\n{}",
+                                        entry.display_name,
+                                        entry.kind.badge(),
+                                        entry.rel_dir,
+                                        s.grid_click_open_tip
+                                    ),
+                                };
+                                resp.on_hover_text(tip_text);
+                            }
+                        }
+                    }
+                    state.grid.rebuild_visibility_sets();
+                });
         });
 }

@@ -1,10 +1,13 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod fps;
 mod gfx;
+mod grid;
 mod i18n;
 mod player;
 mod prof;
+mod scanner;
 mod textures;
 mod ui;
 
@@ -14,8 +17,9 @@ use std::path::PathBuf;
 use winit::event_loop::EventLoop;
 
 const HELP_TEXT: &str = "p2l-player — Lightweight .p2lrt & Cubism player\n\
-Usage: p2l-player [MODEL_PATH] [--backend=<BACKEND>] [--transparent] [--topmost]\n\n\
+Usage: p2l-player [MODEL_OR_DIR_PATH] [--grid] [--backend=<BACKEND>] [--transparent] [--topmost]\n\n\
 Options:\n\
+  --grid         Recursively scan a directory and open tiled grid view\n\
   --backend=<auto|d3d12|d3d11|metal|opengl|vulkan|software>\n\
                  Select GPU rendering backend (default: auto)\n\
   --transparent  Start in frameless transparent desktop mode\n\
@@ -28,6 +32,7 @@ where
 {
     let mut cfg = LaunchConfig {
         initial_model: None,
+        start_grid: false,
         start_transparent: false,
         start_topmost: false,
         backend: RequestedBackend::Auto,
@@ -39,6 +44,7 @@ where
             "-h" | "--help" => {
                 return Ok(None);
             }
+            "--grid" => cfg.start_grid = true,
             "--transparent" => cfg.start_transparent = true,
             "--topmost" => cfg.start_topmost = true,
             "--backend" => {
@@ -85,7 +91,12 @@ fn main() {
     // Start GPU device/pipeline init, Cubism Core discovery, and initial model I/O + PNG decoding
     // immediately before `EventLoop::build()` and window creation so all three run in parallel.
     let preinit_gpu = gfx::PreinitGpu::start(config.backend);
-    let early = app::start_early_startup(config.initial_model.clone());
+    let early_model = if config.start_grid {
+        None
+    } else {
+        config.initial_model.clone()
+    };
+    let early = app::start_early_startup(early_model);
 
     let t_el = std::time::Instant::now();
     let event_loop = EventLoop::<AppEvent>::with_user_event()
@@ -117,11 +128,12 @@ mod tests {
         assert!(cfg.start_topmost);
         assert!(!cfg.start_transparent);
 
-        let cfg2 = parse_args_from([s("--backend"), s("vulkan"), s("--transparent")])
+        let cfg2 = parse_args_from([s("--backend"), s("vulkan"), s("--transparent"), s("--grid")])
             .unwrap()
             .unwrap();
         assert_eq!(cfg2.backend, RequestedBackend::Vulkan);
         assert!(cfg2.start_transparent);
+        assert!(cfg2.start_grid);
     }
 
     #[test]

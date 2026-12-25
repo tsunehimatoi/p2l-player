@@ -48,7 +48,8 @@ QuadOut vs_quad(uint vid : SV_VertexID) {
 }
 
 float4 ps_blit(QuadOut i) : SV_Target {
-    float4 c = saturate(u_tex.Sample(u_samp, i.uv * u_params.xy));
+    float2 uv = u_params.zw + i.uv * u_params.xy;
+    float4 c = saturate(u_tex.Sample(u_samp, uv));
     // Guarantee strictly valid premultiplied alpha (rgb <= a) for DirectComposition DWM blending,
     // including additive Live2D layers over transparent desktop pixels.
     c.a = max(c.a, max(c.r, max(c.g, c.b)));

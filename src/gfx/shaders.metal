@@ -47,7 +47,8 @@ vertex QuadOut vs_quad(uint vid [[vertex_id]]) {
 }
 
 fragment float4 ps_blit(QuadOut in [[stage_in]], constant float4 &u_params [[buffer(0)]], texture2d<float> tex [[texture(0)]], sampler samp [[sampler(0)]]) {
-    float4 c = saturate(tex.sample(samp, in.uv * u_params.xy));
+    float2 uv = u_params.zw + in.uv * u_params.xy;
+    float4 c = saturate(tex.sample(samp, uv));
     c.a = max(c.a, max(c.r, max(c.g, c.b)));
     return c;
 }

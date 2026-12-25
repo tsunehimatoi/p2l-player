@@ -1,5 +1,8 @@
+use crate::fps::FpsCounter;
+use crate::gfx::RigTextureSetId;
+use crate::grid::GridBrowser;
 use crate::i18n::{self, Language};
-use crate::textures::{decode_rig_textures, DecodedPage};
+use crate::textures::{decode_rig_textures_capped, decode_rig_textures_ex, DecodedPage};
 use p2l_runtime::ffi;
 use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
@@ -155,9 +158,76 @@ impl LoadedRig {
         self.handle
     }
 
+    /// Fast grid-mode loader: skips unused parameter/GUI/expression/hit-area FFI inspection and
+    /// checks `still_needed()` before & during PNG decoding so fast scrolling aborts stale loads
+    /// in sub-millisecond time. Returns `Ok(None)` when cancelled.
+    pub fn load_for_grid(
+        path: &Path,
+        max_tex_dim: Option<u32>,
+        parallel_pages: bool,
+        still_needed: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<Self>, String> {
+        if !still_needed() {
+            return Ok(None);
+        }
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| "Model path is not valid UTF-8".to_string())?;
+        let c_path = CString::new(path_str).map_err(|_| "Model path contains interior NUL".to_string())?;
+
+        let mut err_buf = vec![0u8; 512];
+        let handle = unsafe {
+            ffi::p2l_rig_load_file(
+                c_path.as_ptr(),
+                0,
+                err_buf.as_mut_ptr() as *mut c_char,
+                err_buf.len(),
+            )
+        };
+        if handle.is_null() {
+            let msg = c_buf_to_string(&err_buf);
+            return Err(if msg.is_empty() {
+                format!("Failed to load {}", path.display())
+            } else {
+                msg
+            });
+        }
+
+        if !still_needed() {
+            unsafe { ffi::p2l_rig_free(handle) };
+            return Ok(None);
+        }
+
+        let base_dir = if path.is_dir() {
+            Some(path)
+        } else {
+            path.parent()
+        };
+        let Some(pending_pages) =
+            decode_rig_textures_ex(handle, base_dir, max_tex_dim, parallel_pages, still_needed)
+        else {
+            unsafe { ffi::p2l_rig_free(handle) };
+            return Ok(None);
+        };
+
+        unsafe { ffi::p2l_evaluate(handle) };
+        let meta = inspect_rig_meta_light(handle, path);
+        Ok(Some(Self {
+            handle,
+            meta,
+            pending_pages,
+        }))
+    }
+
     /// Loads a `.p2lrt`, `.model3.json`, `.moc3`, `.zip`, `QDPREVIEW`, or model directory on a
-    /// background worker thread and decodes all texture pages in parallel.
+    /// background worker thread and decodes all texture pages in parallel at full resolution.
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
+        Self::load_from_path_capped(path, None)
+    }
+
+    /// Loads a rig and optionally caps each decoded texture page edge to `max_tex_dim` pixels
+    /// (used in tiled grid view for up to 64× lower VRAM usage).
+    pub fn load_from_path_capped(path: &Path, max_tex_dim: Option<u32>) -> Result<Self, String> {
         let path_str = path
             .to_str()
             .ok_or_else(|| "Model path is not valid UTF-8".to_string())?;
@@ -191,7 +261,7 @@ impl LoadedRig {
             path.parent()
         };
         let t_tex = std::time::Instant::now();
-        let pending_pages = decode_rig_textures(handle, base_dir);
+        let pending_pages = decode_rig_textures_capped(handle, base_dir, max_tex_dim);
         crate::prof::span_ms("worker:decode_rig_textures", t_tex);
         let meta = inspect_rig_meta(handle, path);
 
@@ -329,9 +399,18 @@ pub enum DrawerTab {
     Settings,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    Single,
+    Grid,
+}
+
 /// Core player state shared between the event loop, renderer, and UI.
 pub struct PlayerState {
+    pub view_mode: ViewMode,
     pub rig: Option<LoadedRig>,
+    pub single_tex_set: Option<RigTextureSetId>,
+    pub grid: GridBrowser,
     pub camera: Camera,
     pub background: BackgroundMode,
     pub pre_transparent_bg: BackgroundMode,
@@ -339,6 +418,8 @@ pub struct PlayerState {
     // Appearance & i18n
     pub dark_theme: bool,
     pub language: Language,
+    pub show_fps: bool,
+    pub fps: FpsCounter,
 
     // Window & Transparent Desktop mode
     pub transparent_desktop: bool,
@@ -372,12 +453,17 @@ pub struct PlayerState {
 impl Default for PlayerState {
     fn default() -> Self {
         Self {
+            view_mode: ViewMode::Single,
             rig: None,
+            single_tex_set: None,
+            grid: GridBrowser::default(),
             camera: Camera::default(),
             background: BackgroundMode::Dark,
             pre_transparent_bg: BackgroundMode::Dark,
             dark_theme: true,
             language: Language::detect_system(),
+            show_fps: true,
+            fps: FpsCounter::new(),
             transparent_desktop: false,
             always_on_top: false,
             model_opacity: 1.0,
@@ -476,7 +562,6 @@ impl PlayerState {
     }
 
     pub fn apply_behavior_flags(&mut self) {
-        let Some(rig) = self.rig.as_mut() else { return };
         let mut flags = 0u32;
         if self.blink_enabled {
             flags |= 1;
@@ -487,13 +572,28 @@ impl PlayerState {
         if self.gaze_enabled {
             flags |= 4;
         }
-        unsafe { ffi::p2l_behaviors(rig.raw_mut(), flags) };
+        if let Some(rig) = self.rig.as_mut() {
+            unsafe { ffi::p2l_behaviors(rig.raw_mut(), flags) };
+        }
+        self.grid.apply_settings_to_resident(
+            self.blink_enabled,
+            self.breath_enabled,
+            self.gaze_enabled,
+            self.model_opacity,
+        );
     }
 
     pub fn apply_opacity(&mut self) {
+        let op = self.model_opacity.clamp(0.05, 1.0);
         if let Some(rig) = self.rig.as_mut() {
-            unsafe { ffi::p2l_set_opacity(rig.raw_mut(), self.model_opacity.clamp(0.05, 1.0)) };
+            unsafe { ffi::p2l_set_opacity(rig.raw_mut(), op) };
         }
+        self.grid.apply_settings_to_resident(
+            self.blink_enabled,
+            self.breath_enabled,
+            self.gaze_enabled,
+            op,
+        );
     }
 
     pub fn set_advanced(&mut self, enabled: bool) {
@@ -779,6 +879,51 @@ fn c_ptr_to_string(ptr: *const c_char) -> String {
         String::new()
     } else {
         unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+    }
+}
+
+fn inspect_rig_meta_light(handle: *const ffi::Handle, path: &Path) -> RigMeta {
+    let mut cw = 0.0f32;
+    let mut ch = 0.0f32;
+    unsafe { ffi::p2l_canvas(handle, &mut cw, &mut ch) };
+    if cw <= 0.0 || ch <= 0.0 {
+        cw = 1000.0;
+        ch = 1000.0;
+    }
+    let display_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Model".to_string());
+
+    // Only locate the first idle clip (avoid allocating metadata for every param/motion/expression).
+    let mut clips = Vec::new();
+    let clip_count = unsafe { ffi::p2l_clip_count(handle) };
+    for i in 0..clip_count {
+        let group = c_ptr_to_string(unsafe { ffi::p2l_clip_group(handle, i) });
+        let name = c_ptr_to_string(unsafe { ffi::p2l_clip_name(handle, i) });
+        if group.eq_ignore_ascii_case("idle") || name.to_ascii_lowercase().contains("idle") {
+            clips.push(ClipMeta {
+                index: i,
+                name,
+                group,
+                duration: 0.0,
+                looping: true,
+            });
+            break;
+        }
+    }
+
+    RigMeta {
+        display_name,
+        model_kind_label: String::new(),
+        canvas_width: cw,
+        canvas_height: ch,
+        params: Vec::new(),
+        gui_nodes: Vec::new(),
+        clips,
+        expressions: Vec::new(),
+        hit_areas: Vec::new(),
+        advanced_available: 0,
     }
 }
 

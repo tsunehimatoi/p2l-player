@@ -1,4 +1,4 @@
-use super::{egui_image_to_rgba_premul, RenderFrameParams};
+use super::{compute_clipped_blit, egui_image_to_rgba_premul, RenderFrameParams, RigTextureSetId};
 use crate::player::BackgroundMode;
 use crate::textures::DecodedPage;
 use p2l_runtime::ffi;
@@ -27,7 +27,25 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows_core::{Interface, PCSTR};
 use winit::window::Window;
 
-const FRAME_COUNT: u32 = 2;
+const FRAME_COUNT: u32 = 3;
+const MAX_CACHED_TILE_TARGETS: usize = 220;
+const HARD_MAX_TILE_TARGETS: usize = 240;
+const MAX_TILE_GPU_DRAWS_PER_FRAME: usize = 3;
+
+struct CachedD3d11Tile {
+    target: *mut GpuRenderTarget,
+    cached_tex_ptr: u64,
+    /// Owned texture for Vulkan/Software readback modes (`None` in zero-copy D3D11 mode).
+    owned_tex: Option<ID3D11Texture2D>,
+    owned_size: (u32, u32),
+    srv: Option<ID3D11ShaderResourceView>,
+    rendered_w: u32,
+    rendered_h: u32,
+    rendered_pose_gen: u64,
+    u_max: f32,
+    v_max: f32,
+    last_used_frame: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum D3d11HostMode {
@@ -203,9 +221,14 @@ pub struct D3d11Renderer {
     // p2l-runtime GPU backend (zero-copy D3D11, standalone Vulkan, or CPU software)
     p2l_gpu: *mut GpuDevice,
     p2l_target: *mut GpuRenderTarget,
-    p2l_pages: Vec<u32>,
+    p2l_grid_target: *mut GpuRenderTarget,
+    tile_cache: HashMap<RigTextureSetId, CachedD3d11Tile>,
+    free_tile_pool: Vec<CachedD3d11Tile>,
+    render_frame_seq: u64,
+    texture_sets: HashMap<RigTextureSetId, Vec<u32>>,
+    next_tex_set_id: u64,
 
-    // Zero-copy cached SRV for D3D11 target
+    // Zero-copy cached SRV for D3D11 single target
     cached_rig_tex_ptr: u64,
     cached_rig_srv: Option<ID3D11ShaderResourceView>,
 
@@ -306,7 +329,12 @@ impl D3d11Renderer {
             ui_ib_cap: 0,
             p2l_gpu: core.p2l_gpu,
             p2l_target: core.p2l_target,
-            p2l_pages: Vec::new(),
+            p2l_grid_target: ptr::null_mut(),
+            tile_cache: HashMap::new(),
+            free_tile_pool: Vec::new(),
+            render_frame_seq: 0,
+            texture_sets: HashMap::new(),
+            next_tex_set_id: 1,
             cached_rig_tex_ptr: 0,
             cached_rig_srv: None,
             cpu_rig_tex: None,
@@ -357,20 +385,11 @@ impl D3d11Renderer {
         }
     }
 
-    pub fn clear_rig_pages(&mut self) {
-        for tid in self.p2l_pages.drain(..) {
-            if tid != 0 {
-                unsafe { ffi::p2l_gpu_free_texture(self.p2l_gpu, tid) };
-            }
-        }
-    }
-
-    pub fn upload_rig_pages(&mut self, pages: &[Option<DecodedPage>]) {
-        self.clear_rig_pages();
-        self.p2l_pages.reserve(pages.len());
+    pub fn upload_rig_texture_set(&mut self, pages: &[Option<DecodedPage>]) -> RigTextureSetId {
+        let mut tids = Vec::with_capacity(pages.len());
         let (mipmaps, filtering) = match self.mode {
             D3d11HostMode::D3d11ZeroCopy | D3d11HostMode::Vulkan => {
-                (true, p2l_runtime::gpu::FILTER_TRILINEAR)
+                (true, p2l_runtime::gpu::FILTER_ANISO_4X)
             }
             D3d11HostMode::Software => (false, p2l_runtime::gpu::FILTER_BILINEAR),
         };
@@ -389,8 +408,122 @@ impl D3d11Renderer {
                 },
                 _ => 0,
             };
-            self.p2l_pages.push(tid);
+            tids.push(tid);
         }
+        let id = RigTextureSetId(self.next_tex_set_id);
+        self.next_tex_set_id = self.next_tex_set_id.wrapping_add(1).max(1);
+        self.texture_sets.insert(id, tids);
+        id
+    }
+
+    pub fn free_rig_texture_set(&mut self, id: RigTextureSetId) {
+        if let Some(mut slot) = self.tile_cache.remove(&id) {
+            slot.rendered_pose_gen = 0;
+            slot.rendered_w = 0;
+            slot.rendered_h = 0;
+            self.free_tile_pool.push(slot);
+        }
+        if let Some(tids) = self.texture_sets.remove(&id) {
+            for tid in tids {
+                if tid != 0 {
+                    unsafe { ffi::p2l_gpu_free_texture(self.p2l_gpu, tid) };
+                }
+            }
+        }
+    }
+
+    pub fn release_grid_targets(&mut self) {
+        for (_, mut slot) in self.tile_cache.drain() {
+            slot.srv = None;
+            if !slot.target.is_null() {
+                unsafe { ffi::p2l_gpu_target_destroy(self.p2l_gpu, slot.target) };
+            }
+        }
+        for mut slot in self.free_tile_pool.drain(..) {
+            slot.srv = None;
+            if !slot.target.is_null() {
+                unsafe { ffi::p2l_gpu_target_destroy(self.p2l_gpu, slot.target) };
+            }
+        }
+        if !self.p2l_grid_target.is_null() {
+            unsafe { ffi::p2l_gpu_target_destroy(self.p2l_gpu, self.p2l_grid_target) };
+            self.p2l_grid_target = ptr::null_mut();
+        }
+    }
+
+    fn acquire_tile_slot(&mut self, key: RigTextureSetId, cur_frame: u64, min_cap: usize) -> Option<&mut CachedD3d11Tile> {
+        if self.tile_cache.contains_key(&key) {
+            let slot = self.tile_cache.get_mut(&key).unwrap();
+            slot.last_used_frame = cur_frame;
+            return Some(slot);
+        }
+        let max_slots = min_cap.max(MAX_CACHED_TILE_TARGETS).min(HARD_MAX_TILE_TARGETS);
+        let mut slot = if let Some(s) = self.free_tile_pool.pop() {
+            s
+        } else if self.tile_cache.len() >= max_slots {
+            let victim = self
+                .tile_cache
+                .iter()
+                .filter(|(_, s)| s.last_used_frame < cur_frame)
+                .min_by_key(|(_, s)| s.last_used_frame)
+                .map(|(&k, _)| k);
+            if let Some(vk) = victim {
+                let mut s = self.tile_cache.remove(&vk).unwrap();
+                s.rendered_pose_gen = 0;
+                s.rendered_w = 0;
+                s.rendered_h = 0;
+                s
+            } else {
+                let target = if self.mode == D3d11HostMode::D3d11ZeroCopy {
+                    let t = unsafe { ffi::p2l_gpu_target_create(self.p2l_gpu) };
+                    if t.is_null() {
+                        return None;
+                    }
+                    t
+                } else {
+                    ptr::null_mut()
+                };
+                CachedD3d11Tile {
+                    target,
+                    cached_tex_ptr: 0,
+                    owned_tex: None,
+                    owned_size: (0, 0),
+                    srv: None,
+                    rendered_w: 0,
+                    rendered_h: 0,
+                    rendered_pose_gen: 0,
+                    u_max: 1.0,
+                    v_max: 1.0,
+                    last_used_frame: cur_frame,
+                }
+            }
+        } else {
+            let target = if self.mode == D3d11HostMode::D3d11ZeroCopy {
+                let t = unsafe { ffi::p2l_gpu_target_create(self.p2l_gpu) };
+                if t.is_null() {
+                    return None;
+                }
+                t
+            } else {
+                ptr::null_mut()
+            };
+            CachedD3d11Tile {
+                target,
+                cached_tex_ptr: 0,
+                owned_tex: None,
+                owned_size: (0, 0),
+                srv: None,
+                rendered_w: 0,
+                rendered_h: 0,
+                rendered_pose_gen: 0,
+                u_max: 1.0,
+                v_max: 1.0,
+                last_used_frame: cur_frame,
+            }
+        };
+        slot.last_used_frame = cur_frame;
+        self.tile_cache.insert(key, slot);
+        self.tile_cache.get_mut(&key)
     }
 
     fn update_params_cb(&self, params: [f32; 4]) -> Result<(), String> {
@@ -568,143 +701,14 @@ impl D3d11Renderer {
         Ok(())
     }
 
-    pub fn render(&mut self, params: RenderFrameParams<'_>) -> Result<(), String> {
+    pub fn render(&mut self, params: RenderFrameParams<'_>) -> Result<bool, String> {
         let w = params.width.max(1);
         let h = params.height.max(1);
         if w != self.width || h != self.height {
             self.resize(w, h);
         }
 
-        // Unbind SRV slot 0 before `p2l_gpu` potentially writes to its target texture on our
-        // shared D3D11 context (prevents D3D11 RTV/SRV hazard warnings).
-        unsafe {
-            self.context.PSSetShaderResources(0, Some(&[None]));
-        }
-
-        // 1. Render rig via `p2l_gpu`.
-        let mut rig_blit_uv: Option<(f32, f32, ID3D11ShaderResourceView)> = None;
-        if let Some(rig) = params.rig {
-            let samples = match self.mode {
-                D3d11HostMode::D3d11ZeroCopy | D3d11HostMode::Vulkan => 4,
-                D3d11HostMode::Software => 1,
-            };
-            let mut native_tex = 0u64;
-            let mut cap_w = 0u32;
-            let mut cap_h = 0u32;
-            let mut fmt = 0i32;
-            let ensured = unsafe {
-                ffi::p2l_gpu_target_ensure(
-                    self.p2l_gpu,
-                    self.p2l_target,
-                    self.width,
-                    self.height,
-                    samples,
-                    1,
-                    &mut native_tex,
-                    &mut cap_w,
-                    &mut cap_h,
-                    &mut fmt,
-                )
-            };
-            if ensured {
-                let drawn = unsafe {
-                    ffi::p2l_gpu_draw_rig(
-                        self.p2l_gpu,
-                        self.p2l_target,
-                        rig.raw(),
-                        self.p2l_pages.as_ptr(),
-                        self.p2l_pages.len() as u32,
-                        self.width,
-                        self.height,
-                        params.draw_scale,
-                        params.draw_offset_x,
-                        params.draw_offset_y,
-                    )
-                };
-                if drawn {
-                    match self.mode {
-                        D3d11HostMode::D3d11ZeroCopy => {
-                            if native_tex != 0 && cap_w > 0 && cap_h > 0 {
-                                if native_tex != self.cached_rig_tex_ptr {
-                                    self.cached_rig_srv = None;
-                                    self.cached_rig_tex_ptr = 0;
-                                    let borrowed: ManuallyDrop<ID3D11Texture2D> = unsafe {
-                                        ManuallyDrop::new(ID3D11Texture2D::from_raw(
-                                            native_tex as *mut _,
-                                        ))
-                                    };
-                                    let mut srv: Option<ID3D11ShaderResourceView> = None;
-                                    let hr = unsafe {
-                                        self.device.CreateShaderResourceView(
-                                            &*borrowed,
-                                            None,
-                                            Some(&mut srv),
-                                        )
-                                    };
-                                    if hr.is_ok() {
-                                        self.cached_rig_srv = srv;
-                                        self.cached_rig_tex_ptr = native_tex;
-                                    }
-                                }
-                                if let Some(srv) = self.cached_rig_srv.clone() {
-                                    rig_blit_uv = Some((
-                                        self.width as f32 / cap_w as f32,
-                                        self.height as f32 / cap_h as f32,
-                                        srv,
-                                    ));
-                                }
-                            }
-                        }
-                        D3d11HostMode::Vulkan | D3d11HostMode::Software => {
-                            let byte_len = (self.width as usize) * (self.height as usize) * 4;
-                            self.cpu_rig_pixels.resize(byte_len, 0);
-                            let read_ok = unsafe {
-                                ffi::p2l_gpu_target_read_pixels(
-                                    self.p2l_gpu,
-                                    self.p2l_target,
-                                    self.width,
-                                    self.height,
-                                    self.cpu_rig_pixels.as_mut_ptr(),
-                                )
-                            };
-                            if read_ok {
-                                self.ensure_cpu_rig_tex(self.width, self.height)?;
-                                if let (Some(tex), Some(srv)) =
-                                    (self.cpu_rig_tex.as_ref(), self.cpu_rig_srv.clone())
-                                {
-                                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                                    unsafe {
-                                        self.context
-                                            .Map(
-                                                tex,
-                                                0,
-                                                D3D11_MAP_WRITE_DISCARD,
-                                                0,
-                                                Some(&mut mapped),
-                                            )
-                                            .map_err(|e| format!("D3D11 Map(rig blit) failed: {e}"))?;
-                                        let row_bytes = (self.width as usize) * 4;
-                                        let dst_pitch = mapped.RowPitch as usize;
-                                        let dst_base = mapped.pData as *mut u8;
-                                        for y in 0..self.height as usize {
-                                            ptr::copy_nonoverlapping(
-                                                self.cpu_rig_pixels.as_ptr().add(y * row_bytes),
-                                                dst_base.add(y * dst_pitch),
-                                                row_bytes,
-                                            );
-                                        }
-                                        self.context.Unmap(tex, 0);
-                                    }
-                                    rig_blit_uv = Some((1.0, 1.0, srv));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Upload any new/updated egui textures.
+        // 1. Upload any new/updated egui textures and clear backbuffer + optional checker.
         self.upload_egui_textures(params.egui_textures_delta)?;
 
         let rtv = self
@@ -737,26 +741,24 @@ impl D3d11Renderer {
             bottom: self.height as i32,
         };
 
-        // Re-establish complete host pipeline state (shared D3D11 context may have been mutated
-        // by `p2l_gpu_draw_rig`).
+        let bind_host_state = |ctx: &ID3D11DeviceContext, pipes: &Pipelines, rtv: &ID3D11RenderTargetView| unsafe {
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            ctx.RSSetState(&pipes.raster);
+            ctx.OMSetDepthStencilState(None, 0);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetConstantBuffers(0, Some(&[Some(pipes.cb_params.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(pipes.cb_params.clone())]));
+            ctx.PSSetSamplers(0, Some(&[Some(pipes.sampler.clone())]));
+        };
+
+        bind_host_state(&self.context, &self.pipes, &rtv);
         unsafe {
-            self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             self.context.ClearRenderTargetView(&rtv, &clear);
             self.context.RSSetViewports(Some(&[vp]));
             self.context.RSSetScissorRects(Some(&[full_sc]));
-            self.context.RSSetState(&self.pipes.raster);
-            self.context.OMSetDepthStencilState(None, 0);
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context
-                .VSSetConstantBuffers(0, Some(&[Some(self.pipes.cb_params.clone())]));
-            self.context
-                .PSSetConstantBuffers(0, Some(&[Some(self.pipes.cb_params.clone())]));
-            self.context
-                .PSSetSamplers(0, Some(&[Some(self.pipes.sampler.clone())]));
         }
 
-        // 3. Optional procedural checkerboard background.
+        // 2. Optional procedural checkerboard background.
         if params.background == BackgroundMode::Checker {
             self.update_params_cb([
                 self.width as f32,
@@ -773,19 +775,479 @@ impl D3d11Renderer {
             }
         }
 
-        // 4. Composite rig target onto backbuffer with premultiplied alpha clamping.
-        if let Some((u_max, v_max, rig_srv)) = rig_blit_uv {
-            self.update_params_cb([u_max, v_max, 0.0, 0.0])?;
+        // 3. Render dirty/new tiles (<= 3 per frame across ALL modes: D3D11ZeroCopy, Vulkan, AND
+        //    Software!), then hoist host pipeline state ONCE and blit ALL visible cached tiles!
+        let mut has_pending_tile_rerender = false;
+        let is_single_fullscreen = params.rig_draws.len() == 1
+            && params.rig_draws[0].dst_rect[0] == 0.0
+            && params.rig_draws[0].dst_rect[1] == 0.0
+            && (params.rig_draws[0].dst_rect[2] - self.width as f32).abs() < 0.5
+            && (params.rig_draws[0].dst_rect[3] - self.height as f32).abs() < 0.5;
+
+        if !is_single_fullscreen && !params.rig_draws.is_empty() {
+            self.render_frame_seq = self.render_frame_seq.wrapping_add(1);
+            let cur_frame = self.render_frame_seq;
+            let min_cap = params.rig_draws.len() + 16;
+            for item in params.rig_draws {
+                if let Some(slot) = self.tile_cache.get_mut(&item.texture_set) {
+                    slot.last_used_frame = cur_frame;
+                }
+            }
+
+            // Pass 3a: Update at most MAX_TILE_GPU_DRAWS_PER_FRAME dirty/new tiles.
+            let mut gpu_draws_this_frame = 0usize;
+            for item in params.rig_draws {
+                let tw = item.dst_rect[2].round().max(1.0) as u32;
+                let th = item.dst_rect[3].round().max(1.0) as u32;
+                let needs_update = match self.tile_cache.get(&item.texture_set) {
+                    None => true,
+                    Some(s) if s.rendered_pose_gen == 0 || s.srv.is_none() => true,
+                    Some(s) => {
+                        s.rendered_pose_gen != item.pose_gen
+                            || s.rendered_w != tw
+                            || s.rendered_h != th
+                    }
+                };
+                if !needs_update {
+                    continue;
+                }
+                if gpu_draws_this_frame >= MAX_TILE_GPU_DRAWS_PER_FRAME {
+                    has_pending_tile_rerender = true;
+                    continue;
+                }
+
+                let target = if self.mode == D3d11HostMode::D3d11ZeroCopy {
+                    let Some(slot_ref) = self.acquire_tile_slot(item.texture_set, cur_frame, min_cap) else {
+                        continue;
+                    };
+                    slot_ref.target
+                } else {
+                    if self.p2l_grid_target.is_null() {
+                        self.p2l_grid_target = unsafe { ffi::p2l_gpu_target_create(self.p2l_gpu) };
+                    }
+                    if self.p2l_grid_target.is_null() {
+                        continue;
+                    }
+                    if self.acquire_tile_slot(item.texture_set, cur_frame, min_cap).is_none() {
+                        continue;
+                    }
+                    self.p2l_grid_target
+                };
+
+                unsafe {
+                    self.context.PSSetShaderResources(0, Some(&[None]));
+                }
+                let samples = match self.mode {
+                    D3d11HostMode::D3d11ZeroCopy | D3d11HostMode::Vulkan => item.msaa_samples.max(1),
+                    D3d11HostMode::Software => 1,
+                };
+                let pages = self
+                    .texture_sets
+                    .get(&item.texture_set)
+                    .map_or(&[][..], |v| v.as_slice());
+                let mut native_tex = 0u64;
+                let mut cap_w = 0u32;
+                let mut cap_h = 0u32;
+                let mut fmt = 0i32;
+                let ensured = unsafe {
+                    ffi::p2l_gpu_target_ensure(
+                        self.p2l_gpu,
+                        target,
+                        tw,
+                        th,
+                        samples,
+                        1,
+                        &mut native_tex,
+                        &mut cap_w,
+                        &mut cap_h,
+                        &mut fmt,
+                    )
+                };
+                if !ensured {
+                    continue;
+                }
+                let drawn = unsafe {
+                    ffi::p2l_gpu_draw_rig(
+                        self.p2l_gpu,
+                        target,
+                        item.rig.raw(),
+                        pages.as_ptr(),
+                        pages.len() as u32,
+                        tw,
+                        th,
+                        item.draw_scale,
+                        item.draw_offset_x,
+                        item.draw_offset_y,
+                    )
+                };
+                if !drawn {
+                    continue;
+                }
+
+                match self.mode {
+                    D3d11HostMode::D3d11ZeroCopy => {
+                        if native_tex != 0 && cap_w > 0 && cap_h > 0 {
+                            let prev_tex = self
+                                .tile_cache
+                                .get(&item.texture_set)
+                                .map_or(0, |s| s.cached_tex_ptr);
+                            let mut new_srv: Option<ID3D11ShaderResourceView> = None;
+                            if native_tex != prev_tex {
+                                let borrowed: ManuallyDrop<ID3D11Texture2D> = unsafe {
+                                    ManuallyDrop::new(ID3D11Texture2D::from_raw(native_tex as *mut _))
+                                };
+                                let _ = unsafe {
+                                    self.device.CreateShaderResourceView(
+                                        &*borrowed,
+                                        None,
+                                        Some(&mut new_srv),
+                                    )
+                                };
+                            }
+                            if let Some(slot) = self.tile_cache.get_mut(&item.texture_set) {
+                                if native_tex != prev_tex {
+                                    slot.srv = new_srv;
+                                    slot.cached_tex_ptr = native_tex;
+                                }
+                                slot.rendered_w = tw;
+                                slot.rendered_h = th;
+                                slot.rendered_pose_gen = item.pose_gen;
+                                slot.u_max = tw as f32 / cap_w as f32;
+                                slot.v_max = th as f32 / cap_h as f32;
+                                gpu_draws_this_frame += 1;
+                            }
+                        }
+                    }
+                    D3d11HostMode::Vulkan | D3d11HostMode::Software => {
+                        let byte_len = (tw as usize) * (th as usize) * 4;
+                        self.cpu_rig_pixels.resize(byte_len, 0);
+                        let read_ok = unsafe {
+                            ffi::p2l_gpu_target_read_pixels(
+                                self.p2l_gpu,
+                                target,
+                                tw,
+                                th,
+                                self.cpu_rig_pixels.as_mut_ptr(),
+                            )
+                        };
+                        if read_ok {
+                            let need_alloc = self
+                                .tile_cache
+                                .get(&item.texture_set)
+                                .is_some_and(|s| s.owned_size != (tw, th) || s.owned_tex.is_none());
+                            if need_alloc {
+                                let desc = D3D11_TEXTURE2D_DESC {
+                                    Width: tw,
+                                    Height: th,
+                                    MipLevels: 1,
+                                    ArraySize: 1,
+                                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                    Usage: D3D11_USAGE_DYNAMIC,
+                                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                                    MiscFlags: 0,
+                                };
+                                let mut tex: Option<ID3D11Texture2D> = None;
+                                let mut srv: Option<ID3D11ShaderResourceView> = None;
+                                if unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex)) }.is_ok() {
+                                    if let Some(t) = tex.as_ref() {
+                                        let _ = unsafe {
+                                            self.device.CreateShaderResourceView(t, None, Some(&mut srv))
+                                        };
+                                    }
+                                }
+                                if let Some(slot) = self.tile_cache.get_mut(&item.texture_set) {
+                                    slot.owned_tex = tex;
+                                    slot.srv = srv;
+                                    slot.owned_size = (tw, th);
+                                }
+                            }
+                            if let Some(slot) = self.tile_cache.get_mut(&item.texture_set) {
+                                if let Some(tex) = slot.owned_tex.as_ref() {
+                                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                    if unsafe {
+                                        self.context.Map(
+                                            tex,
+                                            0,
+                                            D3D11_MAP_WRITE_DISCARD,
+                                            0,
+                                            Some(&mut mapped),
+                                        )
+                                    }
+                                    .is_ok()
+                                    {
+                                        let row_bytes = (tw as usize) * 4;
+                                        let dst_pitch = mapped.RowPitch as usize;
+                                        let dst_base = mapped.pData as *mut u8;
+                                        unsafe {
+                                            for y in 0..th as usize {
+                                                ptr::copy_nonoverlapping(
+                                                    self.cpu_rig_pixels.as_ptr().add(y * row_bytes),
+                                                    dst_base.add(y * dst_pitch),
+                                                    row_bytes,
+                                                );
+                                            }
+                                            self.context.Unmap(tex, 0);
+                                        }
+                                        slot.rendered_w = tw;
+                                        slot.rendered_h = th;
+                                        slot.rendered_pose_gen = item.pose_gen;
+                                        slot.u_max = 1.0;
+                                        slot.v_max = 1.0;
+                                        gpu_draws_this_frame += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Pass 3b: Hoist host pipeline state ONCE and blit ALL visible cached tiles tightly!
+            bind_host_state(&self.context, &self.pipes, &rtv);
             unsafe {
-                self.context.OMSetBlendState(&self.pipes.blend_premul, None, u32::MAX);
+                self.context
+                    .OMSetBlendState(&self.pipes.blend_premul, None, u32::MAX);
                 self.context.IASetInputLayout(None);
                 self.context.VSSetShader(&self.pipes.vs_quad, None);
                 self.context.PSSetShader(&self.pipes.ps_blit, None);
-                self.context.PSSetShaderResources(0, Some(&[Some(rig_srv)]));
-                self.context.Draw(3, 0);
-                // Immediately unbind the rig SRV so next frame's `p2l_gpu` pass has no hazard.
+            }
+            for item in params.rig_draws {
+                let Some(slot) = self.tile_cache.get(&item.texture_set) else {
+                    continue;
+                };
+                if slot.rendered_pose_gen == 0 {
+                    continue;
+                }
+                let Some(rig_srv) = slot.srv.clone() else {
+                    continue;
+                };
+                if let Some((tile_vp_f, uv_params)) = compute_clipped_blit(
+                    item.dst_rect,
+                    item.clip_rect,
+                    self.width,
+                    self.height,
+                    slot.u_max,
+                    slot.v_max,
+                ) {
+                    self.update_params_cb(uv_params)?;
+                    let tile_vp = D3D11_VIEWPORT {
+                        TopLeftX: tile_vp_f[0],
+                        TopLeftY: tile_vp_f[1],
+                        Width: tile_vp_f[2],
+                        Height: tile_vp_f[3],
+                        MinDepth: 0.0,
+                        MaxDepth: 1.0,
+                    };
+                    let tile_sc = RECT {
+                        left: tile_vp_f[0] as i32,
+                        top: tile_vp_f[1] as i32,
+                        right: (tile_vp_f[0] + tile_vp_f[2]) as i32,
+                        bottom: (tile_vp_f[1] + tile_vp_f[3]) as i32,
+                    };
+                    unsafe {
+                        self.context.RSSetViewports(Some(&[tile_vp]));
+                        self.context.RSSetScissorRects(Some(&[tile_sc]));
+                        self.context.PSSetShaderResources(0, Some(&[Some(rig_srv)]));
+                        self.context.Draw(3, 0);
+                    }
+                }
+            }
+            unsafe {
                 self.context.PSSetShaderResources(0, Some(&[None]));
             }
+        } else {
+            for item in params.rig_draws {
+                let tw = item.dst_rect[2].round().max(1.0) as u32;
+                let th = item.dst_rect[3].round().max(1.0) as u32;
+                let samples = match self.mode {
+                    D3d11HostMode::D3d11ZeroCopy | D3d11HostMode::Vulkan => item.msaa_samples.max(1),
+                    D3d11HostMode::Software => 1,
+                };
+
+                let target = if is_single_fullscreen {
+                    self.p2l_target
+                } else {
+                    if self.p2l_grid_target.is_null() {
+                        self.p2l_grid_target = unsafe { ffi::p2l_gpu_target_create(self.p2l_gpu) };
+                    }
+                    if self.p2l_grid_target.is_null() {
+                        continue;
+                    }
+                    self.p2l_grid_target
+                };
+
+                unsafe {
+                    self.context.PSSetShaderResources(0, Some(&[None]));
+                }
+
+                let pages = self
+                    .texture_sets
+                    .get(&item.texture_set)
+                    .map_or(&[][..], |v| v.as_slice());
+
+                let mut native_tex = 0u64;
+                let mut cap_w = 0u32;
+                let mut cap_h = 0u32;
+                let mut fmt = 0i32;
+                let ensured = unsafe {
+                    ffi::p2l_gpu_target_ensure(
+                        self.p2l_gpu,
+                        target,
+                        tw,
+                        th,
+                        samples,
+                        1,
+                        &mut native_tex,
+                        &mut cap_w,
+                        &mut cap_h,
+                        &mut fmt,
+                    )
+                };
+                if !ensured {
+                    continue;
+                }
+                let drawn = unsafe {
+                    ffi::p2l_gpu_draw_rig(
+                        self.p2l_gpu,
+                        target,
+                        item.rig.raw(),
+                        pages.as_ptr(),
+                        pages.len() as u32,
+                        tw,
+                        th,
+                        item.draw_scale,
+                        item.draw_offset_x,
+                        item.draw_offset_y,
+                    )
+                };
+                if !drawn {
+                    continue;
+                }
+
+                let rig_blit_uv: Option<(f32, f32, ID3D11ShaderResourceView)> = match self.mode {
+                    D3d11HostMode::D3d11ZeroCopy => {
+                        if native_tex != 0 && cap_w > 0 && cap_h > 0 {
+                            if native_tex != self.cached_rig_tex_ptr {
+                                self.cached_rig_srv = None;
+                                self.cached_rig_tex_ptr = 0;
+                                let borrowed: ManuallyDrop<ID3D11Texture2D> = unsafe {
+                                    ManuallyDrop::new(ID3D11Texture2D::from_raw(native_tex as *mut _))
+                                };
+                                let mut srv: Option<ID3D11ShaderResourceView> = None;
+                                let hr = unsafe {
+                                    self.device
+                                        .CreateShaderResourceView(&*borrowed, None, Some(&mut srv))
+                                };
+                                if hr.is_ok() {
+                                    self.cached_rig_srv = srv;
+                                    self.cached_rig_tex_ptr = native_tex;
+                                }
+                            }
+                            self.cached_rig_srv
+                                .clone()
+                                .map(|srv| (tw as f32 / cap_w as f32, th as f32 / cap_h as f32, srv))
+                        } else {
+                            None
+                        }
+                    }
+                    D3d11HostMode::Vulkan | D3d11HostMode::Software => {
+                        let byte_len = (tw as usize) * (th as usize) * 4;
+                        self.cpu_rig_pixels.resize(byte_len, 0);
+                        let read_ok = unsafe {
+                            ffi::p2l_gpu_target_read_pixels(
+                                self.p2l_gpu,
+                                target,
+                                tw,
+                                th,
+                                self.cpu_rig_pixels.as_mut_ptr(),
+                            )
+                        };
+                        if read_ok {
+                            self.ensure_cpu_rig_tex(tw, th)?;
+                            if let (Some(tex), Some(srv)) =
+                                (self.cpu_rig_tex.as_ref(), self.cpu_rig_srv.clone())
+                            {
+                                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                unsafe {
+                                    self.context
+                                        .Map(
+                                            tex,
+                                            0,
+                                            D3D11_MAP_WRITE_DISCARD,
+                                            0,
+                                            Some(&mut mapped),
+                                        )
+                                        .map_err(|e| format!("D3D11 Map(rig blit) failed: {e}"))?;
+                                    let row_bytes = (tw as usize) * 4;
+                                    let dst_pitch = mapped.RowPitch as usize;
+                                    let dst_base = mapped.pData as *mut u8;
+                                    for y in 0..th as usize {
+                                        ptr::copy_nonoverlapping(
+                                            self.cpu_rig_pixels.as_ptr().add(y * row_bytes),
+                                            dst_base.add(y * dst_pitch),
+                                            row_bytes,
+                                        );
+                                    }
+                                    self.context.Unmap(tex, 0);
+                                }
+                                Some((1.0, 1.0, srv))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                };
+
+                if let Some((u_max, v_max, rig_srv)) = rig_blit_uv {
+                    if let Some((tile_vp_f, uv_params)) = compute_clipped_blit(
+                        item.dst_rect,
+                        item.clip_rect,
+                        self.width,
+                        self.height,
+                        u_max,
+                        v_max,
+                    ) {
+                        bind_host_state(&self.context, &self.pipes, &rtv);
+                        self.update_params_cb(uv_params)?;
+                        let tile_vp = D3D11_VIEWPORT {
+                            TopLeftX: tile_vp_f[0],
+                            TopLeftY: tile_vp_f[1],
+                            Width: tile_vp_f[2],
+                            Height: tile_vp_f[3],
+                            MinDepth: 0.0,
+                            MaxDepth: 1.0,
+                        };
+                        let tile_sc = RECT {
+                            left: tile_vp_f[0] as i32,
+                            top: tile_vp_f[1] as i32,
+                            right: (tile_vp_f[0] + tile_vp_f[2]) as i32,
+                            bottom: (tile_vp_f[1] + tile_vp_f[3]) as i32,
+                        };
+                        unsafe {
+                            self.context.RSSetViewports(Some(&[tile_vp]));
+                            self.context.RSSetScissorRects(Some(&[tile_sc]));
+                            self.context.OMSetBlendState(&self.pipes.blend_premul, None, u32::MAX);
+                            self.context.IASetInputLayout(None);
+                            self.context.VSSetShader(&self.pipes.vs_quad, None);
+                            self.context.PSSetShader(&self.pipes.ps_blit, None);
+                            self.context.PSSetShaderResources(0, Some(&[Some(rig_srv)]));
+                            self.context.Draw(3, 0);
+                            self.context.PSSetShaderResources(0, Some(&[None]));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Restore full viewport & host pipeline state before egui pass.
+        bind_host_state(&self.context, &self.pipes, &rtv);
+        unsafe {
+            self.context.RSSetViewports(Some(&[vp]));
+            self.context.RSSetScissorRects(Some(&[full_sc]));
         }
 
         // 5. Render egui HUD & panels on top.
@@ -925,18 +1387,17 @@ impl D3d11Renderer {
             }
         }
 
-        // 6. Present swapchain (skip VSync wait on first frame for instant startup).
-        let sync_interval = if self.first_present_done { 1 } else { 0 };
+        // 6. Present swapchain tear-free via DirectComposition without VBlank stall.
         self.first_present_done = true;
         unsafe {
-            let _ = self.swap_chain.Present(sync_interval, DXGI_PRESENT(0));
+            let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
         }
 
         for id in &params.egui_textures_delta.free {
             self.egui_textures.remove(id);
         }
 
-        Ok(())
+        Ok(has_pending_tile_rerender)
     }
 }
 
@@ -946,10 +1407,17 @@ impl Drop for D3d11Renderer {
             self.context.PSSetShaderResources(0, Some(&[None]));
             self.context.OMSetRenderTargets(None, None);
         }
-        // Release our cached SRV reference to `p2l_gpu`'s native target BEFORE destroying target.
+        // Release cached SRV references to `p2l_gpu` targets BEFORE destroying targets.
         self.cached_rig_srv = None;
         self.cached_rig_tex_ptr = 0;
-        self.clear_rig_pages();
+        self.release_grid_targets();
+        for (_, tids) in self.texture_sets.drain() {
+            for tid in tids {
+                if tid != 0 {
+                    unsafe { ffi::p2l_gpu_free_texture(self.p2l_gpu, tid) };
+                }
+            }
+        }
         if !self.p2l_target.is_null() {
             unsafe { ffi::p2l_gpu_target_destroy(self.p2l_gpu, self.p2l_target) };
             self.p2l_target = ptr::null_mut();

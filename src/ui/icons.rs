@@ -6,6 +6,7 @@ use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 #[derive(Clone, Copy, Debug)]
 pub enum Icon {
     FolderOpen,
+    Grid,
     Play,
     Pause,
     Reset,
@@ -47,6 +48,13 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, tint: Color32) {
             ];
             painter.add(Shape::closed_line(outline, stroke));
             painter.line_segment([pt(2.2, 8.2), pt(15.8, 8.2)], fine);
+        }
+        Icon::Grid => {
+            let r = CornerRadius::same((1.2 * s).round().max(1.0) as u8);
+            for (x0, y0) in [(2.8, 2.8), (10.2, 2.8), (2.8, 10.2), (10.2, 10.2)] {
+                let cell = Rect::from_min_max(pt(x0, y0), pt(x0 + 5.0, y0 + 5.0));
+                painter.rect_stroke(cell, r, stroke, egui::StrokeKind::Inside);
+            }
         }
         Icon::Play => {
             let tri = vec![pt(5.4, 3.6), pt(14.8, 9.0), pt(5.4, 14.4)];

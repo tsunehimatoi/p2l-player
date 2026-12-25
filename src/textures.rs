@@ -17,12 +17,48 @@ enum PageSource<'a> {
     Unsupported,
 }
 
+/// Estimates GPU VRAM bytes occupied by `pages` including the mipmap chain (`~1.33×` L0).
+pub fn estimate_pages_vram_bytes(pages: &[Option<DecodedPage>]) -> usize {
+    pages
+        .iter()
+        .flatten()
+        .map(|p| {
+            let l0 = (p.width as usize)
+                .saturating_mul(p.height as usize)
+                .saturating_mul(4);
+            l0.saturating_add(l0 / 3)
+        })
+        .sum()
+}
+
 /// Extracts and decodes all texture pages for `rig` in parallel using `std::thread::scope`,
 /// converting directly into premultiplied BGRA8 on worker threads so GPU upload is zero-copy.
-pub fn decode_rig_textures(rig: *const ffi::Handle, base_dir: Option<&Path>) -> Vec<Option<DecodedPage>> {
+/// Optionally downsamples pages by exact 2×2 premultiplied halving passes until
+/// `max(width, height) <= max_dim`.
+pub fn decode_rig_textures_capped(
+    rig: *const ffi::Handle,
+    base_dir: Option<&Path>,
+    max_dim: Option<u32>,
+) -> Vec<Option<DecodedPage>> {
+    decode_rig_textures_ex(rig, base_dir, max_dim, true, &|| true).unwrap_or_default()
+}
+
+/// Extended texture decoder supporting optional single-thread page decoding (to avoid thread
+/// oversubscription inside a multi-worker grid pool) and early cancellation via `still_needed`.
+/// Returns `None` if cancelled before completing all pages.
+pub fn decode_rig_textures_ex(
+    rig: *const ffi::Handle,
+    base_dir: Option<&Path>,
+    max_dim: Option<u32>,
+    parallel_pages: bool,
+    still_needed: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<Option<DecodedPage>>> {
+    if !still_needed() {
+        return None;
+    }
     let count = unsafe { ffi::p2l_texture_count(rig) };
     if count == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
     let mut sources = Vec::with_capacity(count as usize);
@@ -41,7 +77,7 @@ pub fn decode_rig_textures(rig: *const ffi::Handle, base_dir: Option<&Path>) -> 
 
         let src = match kind {
             0 if !data.is_null() && len > 0 => {
-                // Safety: `rig` remains alive and immutable for the entire duration of `std::thread::scope`.
+                // Safety: `rig` remains alive and immutable for the entire duration of this function.
                 let slice = unsafe { std::slice::from_raw_parts(data, len) };
                 PageSource::EmbeddedPng(slice)
             }
@@ -57,23 +93,42 @@ pub fn decode_rig_textures(rig: *const ffi::Handle, base_dir: Option<&Path>) -> 
         sources.push(src);
     }
 
-    if sources.len() == 1 {
-        return vec![decode_single(&sources[0])];
+    if !parallel_pages || sources.len() == 1 {
+        let mut out = Vec::with_capacity(sources.len());
+        for src in &sources {
+            if !still_needed() {
+                return None;
+            }
+            out.push(decode_single(src, max_dim));
+        }
+        return Some(out);
     }
 
-    std::thread::scope(|scope| {
+    let pages = std::thread::scope(|scope| {
         let handles: Vec<_> = sources
             .iter()
-            .map(|src| scope.spawn(move || decode_single(src)))
+            .map(|src| {
+                scope.spawn(move || {
+                    if !still_needed() {
+                        return None;
+                    }
+                    Some(decode_single(src, max_dim))
+                })
+            })
             .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().ok().flatten())
-            .collect()
-    })
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            match h.join().ok().flatten() {
+                Some(page) => out.push(page),
+                None => return None,
+            }
+        }
+        Some(out)
+    });
+    pages
 }
 
-fn decode_single(src: &PageSource<'_>) -> Option<DecodedPage> {
+fn decode_single(src: &PageSource<'_>, max_dim: Option<u32>) -> Option<DecodedPage> {
     let bytes_owned;
     let bytes: &[u8] = match src {
         PageSource::EmbeddedPng(b) => b,
@@ -86,10 +141,21 @@ fn decode_single(src: &PageSource<'_>) -> Option<DecodedPage> {
 
     let mut image = png::decode(bytes)?;
     rgba_to_bgra_premul_in_place(&mut image.rgba);
+    let mut w = image.width;
+    let mut h = image.height;
+    let mut pixels = image.rgba;
+    if let Some(limit) = max_dim.filter(|&l| l > 0) {
+        while (w > limit || h > limit) && (w > 1 || h > 1) {
+            let (nw, nh, next) = downsample_half_bgra_premul(&pixels, w, h);
+            w = nw;
+            h = nh;
+            pixels = next;
+        }
+    }
     Some(DecodedPage {
-        width: image.width,
-        height: image.height,
-        bgra_premul: image.rgba,
+        width: w,
+        height: h,
+        bgra_premul: pixels,
     })
 }
 
@@ -113,9 +179,58 @@ fn rgba_to_bgra_premul_in_place(pixels: &mut [u8]) {
     }
 }
 
+/// 2×2 box-filter downsampling on premultiplied BGRA8 pixels (exact, halo-free, auto-vectorized).
+pub(crate) fn downsample_half_bgra_premul(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let pw = w as usize;
+    let ph = h as usize;
+    let nw = (pw / 2).max(1);
+    let nh = (ph / 2).max(1);
+    let mut dst = vec![0u8; nw * nh * 4];
+
+    if pw == nw * 2 && ph == nh * 2 {
+        let src_stride = pw * 4;
+        let dst_stride = nw * 4;
+        for (y, dst_row) in dst.chunks_exact_mut(dst_stride).enumerate() {
+            let r0 = &src[(y * 2) * src_stride..(y * 2 + 1) * src_stride];
+            let r1 = &src[(y * 2 + 1) * src_stride..(y * 2 + 2) * src_stride];
+            for ((out, p0), p1) in dst_row
+                .chunks_exact_mut(4)
+                .zip(r0.chunks_exact(8))
+                .zip(r1.chunks_exact(8))
+            {
+                out[0] = ((p0[0] as u16 + p0[4] as u16 + p1[0] as u16 + p1[4] as u16 + 2) >> 2) as u8;
+                out[1] = ((p0[1] as u16 + p0[5] as u16 + p1[1] as u16 + p1[5] as u16 + 2) >> 2) as u8;
+                out[2] = ((p0[2] as u16 + p0[6] as u16 + p1[2] as u16 + p1[6] as u16 + 2) >> 2) as u8;
+                out[3] = ((p0[3] as u16 + p0[7] as u16 + p1[3] as u16 + p1[7] as u16 + 2) >> 2) as u8;
+            }
+        }
+    } else {
+        for y in 0..nh {
+            let sy0 = (y * 2).min(ph - 1);
+            let sy1 = (y * 2 + 1).min(ph - 1);
+            let r0 = &src[sy0 * pw * 4..(sy0 + 1) * pw * 4];
+            let r1 = &src[sy1 * pw * 4..(sy1 + 1) * pw * 4];
+            let dst_row = &mut dst[y * nw * 4..(y + 1) * nw * 4];
+            for x in 0..nw {
+                let sx0 = (x * 2).min(pw - 1) * 4;
+                let sx1 = (x * 2 + 1).min(pw - 1) * 4;
+                let out = &mut dst_row[x * 4..x * 4 + 4];
+                for c in 0..4 {
+                    let s = r0[sx0 + c] as u16
+                        + r0[sx1 + c] as u16
+                        + r1[sx0 + c] as u16
+                        + r1[sx1 + c] as u16;
+                    out[c] = ((s + 2) >> 2) as u8;
+                }
+            }
+        }
+    }
+    (nw as u32, nh as u32, dst)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{premul_u8, rgba_to_bgra_premul_in_place};
+    use super::{downsample_half_bgra_premul, premul_u8, rgba_to_bgra_premul_in_place};
 
     #[test]
     fn premul_u8_matches_exact_rounded_division_for_all_inputs() {
@@ -138,5 +253,21 @@ mod tests {
         assert_eq!(&px[0..4], &[50, 100, 200, 255]);
         assert_eq!(&px[4..8], &[0, 0, 0, 0]);
         assert_eq!(&px[8..12], &[32, 64, 128, 128]);
+    }
+
+    #[test]
+    fn downsample_half_averages_2x2_blocks_cleanly() {
+        // 4x2 image: left 2x2 block is [40,80,120,200], right 2x2 block is [0,0,0,0].
+        let mut src = vec![0u8; 4 * 2 * 4];
+        for y in 0..2 {
+            for x in 0..2 {
+                let off = (y * 4 + x) * 4;
+                src[off..off + 4].copy_from_slice(&[40, 80, 120, 200]);
+            }
+        }
+        let (nw, nh, dst) = downsample_half_bgra_premul(&src, 4, 2);
+        assert_eq!((nw, nh), (2, 1));
+        assert_eq!(&dst[0..4], &[40, 80, 120, 200]);
+        assert_eq!(&dst[4..8], &[0, 0, 0, 0]);
     }
 }
