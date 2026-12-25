@@ -1,32 +1,51 @@
 # p2l-player
 
-Lightweight, fast-startup cross-platform player for `.p2lrt` rigs and Cubism (`.moc3` / `.model3.json` / `.zip`) models via `p2l-runtime` (`cubism-host`), styled to match the PSD2Live editor.
+Lightweight, fast-startup cross-platform Live2D viewer for `.p2lrt` rigs and Cubism (`.moc3` / `.model3.json` / `.zip`) models powered by [`p2l-runtime`](https://github.com/tsunehimatoi/psd2live/tree/master/runtime) (`cubism-host`), styled to match the [PSD2Live](https://github.com/tsunehimatoi/psd2live) editor.
 
-## Features
+## Highlights
 
-- **Preview**: Pan/zoom/fit canvas, Dark/Light/Grid/Transparent backgrounds, drag-and-drop or CLI loading, async parallel texture decoding.
-- **Parameters & Expressions**: Grouped parameter sliders with search, double-click reset, one-click reset all, expressions switcher, physics/blink/breath/gaze toggles, live settled-state idle sleep.
-- **Animation**: Motion clip switcher, play/pause, speed control, interactive timeline scrubber.
-- **Transparent Desktop & Always-on-Top**:
-  - Frameless per-pixel alpha transparent window (`WS_EX_NOREDIRECTIONBITMAP` + DirectComposition + D3D12/D3D11 on Windows, transparent `CAMetalLayer` + Metal on macOS, transparent GL visual + zero-copy OpenGL 3.3 Core on Linux).
-  - Automatic GPU fallback chain (Windows: D3D12 → D3D11 → Software; Linux: OpenGL 3.3 Core → Software) plus explicit `--backend` selection (`auto`, `d3d12`, `d3d11`, `metal`, `opengl`, `vulkan`, `software`).
-  - Left-drag moves the frameless window, Right/Middle-drag pans the model, Scroll zooms.
-- **Editor-Aligned UI & Multi-Language**:
-  - Exact PSD2Live `ToolColors.Dark` / `ToolColors.Light`, `Corners`, and `FloatingBar` chrome.
-  - Auto-detects OS locale (`简体中文`, `English`, `日本語`, `한국어`) with manual override in Options.
+- **Ultra-Fast Cold Start & Lightweight Binary**: Pure Rust (`winit` + `egui` + zero-copy native GPU rendering), build-time precompiled D3D12 DXBC and Metal `.metallib` shaders, parallel GPU/model initialization, and parallel PNG decode + premultiplied BGRA8 upload.
+- **Native Hardware Acceleration & Fallback**:
+  - **Windows**: Direct3D 12 (primary, zero-copy) → Direct3D 11 (zero-copy fallback) → Software, with DirectComposition per-pixel transparent desktop support (`WS_EX_NOREDIRECTIONBITMAP`). Also supports `--backend=vulkan` and `--backend=software`.
+  - **macOS**: Native Metal (zero-copy) with transparent `CAMetalLayer`.
+  - **Linux**: Native OpenGL 3.3 Core (zero-copy) with automatic Software fallback and transparent EGL/GLX surface.
+- **Preview, Parameters & Animation**:
+  - Pan/zoom/fit canvas, hit-area clicks, Dark/Light/Checkerboard/Transparent Desktop backgrounds, always-on-top pin, drag-and-drop or CLI loading.
+  - Grouped parameter tracks with search, key-point snapping & right-click key-point selection, live parameter overrides during animation playback, expressions, physics/blink/breath/gaze toggles, and interactive timeline scrubber.
+  - Auto-detected 4-language UI (`简体中文`, `English`, `日本語`, `한국어`).
 
-## Usage
+## Build & Run
+
+Requires Rust 1.87+.
 
 ```bash
-cargo run --release -- [path/to/model.p2lrt | model3.json | .moc3 | .zip] [--backend=<auto|d3d12|d3d11|metal|opengl|vulkan|software>] [--transparent] [--topmost]
+cargo build --release
+cargo run --release -- [MODEL_PATH] [--backend=<auto|d3d12|d3d11|metal|opengl|vulkan|software>] [--transparent] [--topmost]
 ```
 
-### Shortcuts
+Supported model inputs: `.p2lrt`, `.model3.json`, `.moc3`, `.zip`, `QDPREVIEW`, or model directories.
+
+> **Note on Cubism models (`.moc3` / `.model3.json`)**: This repository does not bundle or redistribute Live2D Cubism SDK binaries. To load Cubism models, provide your own official `Live2DCubismCore` shared library (`.dll` / `.dylib` / `.so`) via standard search paths or select it from the in-app **Options** tab.
+
+### Local `p2l-runtime` Development
+
+If you have a sibling checkout of `psd2live` at `../psd2live`, you can override the git dependency locally by creating `.cargo/config.toml` (gitignored):
+
+```toml
+[patch."https://github.com/tsunehimatoi/psd2live.git"]
+p2l-runtime = { path = "../psd2live/runtime" }
+```
+
+## Shortcuts
 
 - `O`: Open model
 - `Space`: Play / Pause motion
-- `Tab`: Toggle parameter & animation panel
+- `Tab`: Toggle parameter & animation drawer
 - `D`: Toggle transparent desktop mode
 - `T`: Toggle always-on-top
 - `R`: Reset camera view
-- `Esc`: Exit transparent desktop / close panel
+- `Esc`: Exit transparent desktop / close drawer
+
+## License
+
+MIT — see [LICENSE](LICENSE).

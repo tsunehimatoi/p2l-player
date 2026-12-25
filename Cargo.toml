@@ -4,10 +4,12 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
-description = "Lightweight, fast-startup cross-platform Live2D (.p2lrt & Cubism host) player with transparent desktop pet mode."
+description = "Lightweight, fast-startup cross-platform Live2D (.p2lrt & Cubism host) player with transparent desktop mode."
+repository = "https://github.com/tsunehimatoi/p2l-player"
+homepage = "https://github.com/tsunehimatoi/p2l-player"
 
 [dependencies]
-p2l-runtime = { path = "../psd2live/runtime", default-features = false, features = ["cubism-host"] }
+p2l-runtime = { git = "https://github.com/tsunehimatoi/psd2live.git", branch = "master", default-features = false, features = ["cubism-host"] }
 winit = { version = "0.30", features = ["rwh_06"] }
 raw-window-handle = "0.6"
 egui = { version = "0.31", default-features = false, features = ["default_fonts"] }
