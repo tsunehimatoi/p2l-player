@@ -1,5 +1,7 @@
 /target
 /.cargo/config.toml
+__pycache__/
+*.pyc
 *.pdb
 *.log
 .DS_Store
