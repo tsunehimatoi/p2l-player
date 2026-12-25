@@ -232,6 +232,12 @@ impl PlayerApp {
             self.state.always_on_top = !self.state.always_on_top;
             self.apply_window_mode();
         }
+        if actions.select_background.is_some() {
+            if let Some(bg) = actions.select_background {
+                self.state.set_background_mode(bg);
+                self.apply_window_mode();
+            }
+        }
         if actions.toggle_transparent_desktop {
             let next = !self.state.transparent_desktop;
             self.state.set_transparent_desktop(next);
@@ -549,10 +555,7 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
                         self.needs_redraw = true;
                     }
                     Key::Named(NamedKey::Escape) => {
-                        if self.state.hide_ui {
-                            self.state.hide_ui = false;
-                            self.needs_redraw = true;
-                        } else if self.state.transparent_desktop {
+                        if self.state.transparent_desktop {
                             self.state.set_transparent_desktop(false);
                             self.apply_window_mode();
                         } else if self.state.drawer_open {
@@ -569,10 +572,6 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
                         "t" => {
                             self.state.always_on_top = !self.state.always_on_top;
                             self.apply_window_mode();
-                        }
-                        "h" => {
-                            self.state.hide_ui = !self.state.hide_ui;
-                            self.needs_redraw = true;
                         }
                         "r" => {
                             self.state.camera.reset();

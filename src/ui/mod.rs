@@ -3,7 +3,7 @@ pub mod theme;
 pub mod widgets;
 
 use crate::i18n::{self, Language};
-use crate::player::{DrawerTab, PlayerState};
+use crate::player::{BackgroundMode, DrawerTab, PlayerState};
 use egui::{Align2, Id, Margin, Pos2, RichText, Sense, Vec2};
 use icons::Icon;
 
@@ -14,20 +14,24 @@ const BOTTOM_DOCK_CLEARANCE: f32 = 54.0;
 pub struct UiActions {
     pub open_model_dialog: bool,
     pub open_cubism_dialog: bool,
+    pub select_background: Option<BackgroundMode>,
     pub toggle_transparent_desktop: bool,
     pub toggle_always_on_top: bool,
     pub theme_changed: bool,
     pub reset_camera: bool,
 }
 
+fn bg_icon(mode: BackgroundMode) -> Icon {
+    match mode {
+        BackgroundMode::Dark => Icon::BgSolidDark,
+        BackgroundMode::Light => Icon::BgSolidLight,
+        BackgroundMode::Checker => Icon::BgChecker,
+        BackgroundMode::Transparent => Icon::BgTransparent,
+    }
+}
+
 pub fn build_ui(ctx: &egui::Context, state: &mut PlayerState) -> UiActions {
     let mut actions = UiActions::default();
-
-    // Minimal restore icon button anchored in the same bottom-center spot when UI is hidden (H).
-    if state.hide_ui {
-        draw_hidden_ui_chip(ctx, state);
-        return actions;
-    }
 
     // Smooth drawer open/close transition (`Motion::Expand` = 100ms in, `Motion::Instant` = 80ms out).
     let drawer_dur = if state.drawer_open {
@@ -63,29 +67,6 @@ pub fn build_ui(ctx: &egui::Context, state: &mut PlayerState) -> UiActions {
     }
 
     actions
-}
-
-fn draw_hidden_ui_chip(ctx: &egui::Context, state: &mut PlayerState) {
-    let s = i18n::tr(state.language);
-    let dark = state.dark_theme;
-    let hover_id = Id::new("restore_bar_lift");
-    let last_hover = ctx.data(|d| d.get_temp::<bool>(hover_id).unwrap_or(false));
-    let lift_t = ctx.animate_bool_with_time(hover_id.with("t"), last_hover, widgets::MOTION_QUICK);
-
-    let resp = egui::Area::new(Id::new("restore_ui_chip"))
-        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -10.0))
-        .show(ctx, |ui| {
-            theme::floating_bar_frame_lifted(dark, lift_t).show(ui, |ui| {
-                if widgets::icon_button(ui, dark, "restore_ui_btn", Icon::Eye, false, 26.0)
-                    .on_hover_text(s.hide_ui_tip)
-                    .clicked()
-                {
-                    state.hide_ui = false;
-                }
-            });
-        });
-    let hovered = ctx.pointer_hover_pos().is_some_and(|p| resp.response.rect.contains(p));
-    ctx.data_mut(|d| d.insert_temp(hover_id, hovered));
 }
 
 /// Unified bottom-centered dock merging file, playback, timeline, view, and window actions.
@@ -259,22 +240,57 @@ fn draw_unified_bottom_dock(ctx: &egui::Context, state: &mut PlayerState, action
 
                     widgets::bar_divider(ui, dark);
 
-                    // 3. View & Window controls (all fixed 26x26 icon buttons, always present in exact order)
+                    // 3. View & Window controls (fixed 26x26 icon buttons with rich hover tooltips)
+                    let bg_popup_id = Id::new("bg_dropdown_popup");
+                    let bg_open = ui.memory(|m| m.is_popup_open(bg_popup_id));
                     let bg_tip = format!("{} ({})", s.bg_tip, state.background.label(state.language));
-                    if widgets::icon_button_ex(
+                    let bg_resp = widgets::icon_button(
                         ui,
                         dark,
                         "dock_bg",
-                        Icon::Backdrop,
-                        false,
-                        !state.transparent_desktop,
+                        bg_icon(state.background),
+                        bg_open || state.transparent_desktop,
                         26.0,
                     )
-                    .on_hover_text(bg_tip)
-                    .clicked()
-                    {
-                        state.background = state.background.next_opaque();
+                    .on_hover_text(bg_tip);
+                    if bg_resp.clicked() {
+                        ui.memory_mut(|m| m.toggle_popup(bg_popup_id));
                     }
+
+                    egui::popup::popup_above_or_below_widget(
+                        ui,
+                        bg_popup_id,
+                        &bg_resp,
+                        egui::AboveOrBelow::Above,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.set_min_width(156.0);
+                            ui.set_max_width(172.0);
+                            ui.label(
+                                RichText::new(s.bg_menu_header)
+                                    .size(10.5)
+                                    .color(p.text_muted)
+                                    .strong(),
+                            );
+                            ui.add_space(3.0);
+                            for mode in BackgroundMode::ALL {
+                                let checked = state.background == mode;
+                                if widgets::dcc_menu_item(
+                                    ui,
+                                    dark,
+                                    ("bg_item", mode as u8),
+                                    bg_icon(mode),
+                                    mode.label(state.language),
+                                    checked,
+                                )
+                                .clicked()
+                                {
+                                    actions.select_background = Some(mode);
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            }
+                        },
+                    );
 
                     if widgets::icon_button_ex(ui, dark, "dock_fit", Icon::Fit, false, has_rig, 26.0)
                         .on_hover_text(s.fit_tip)
@@ -295,32 +311,6 @@ fn draw_unified_bottom_dock(ctx: &egui::Context, state: &mut PlayerState, action
                     .clicked()
                     {
                         actions.toggle_always_on_top = true;
-                    }
-
-                    let trans_tip = if state.transparent_desktop {
-                        format!("{} (D)", s.exit_transparent)
-                    } else {
-                        s.transparent_desktop_tip.to_string()
-                    };
-                    if widgets::icon_button(
-                        ui,
-                        dark,
-                        "dock_trans",
-                        Icon::Transparent,
-                        state.transparent_desktop,
-                        26.0,
-                    )
-                    .on_hover_text(trans_tip)
-                    .clicked()
-                    {
-                        actions.toggle_transparent_desktop = true;
-                    }
-
-                    if widgets::icon_button(ui, dark, "dock_hide", Icon::EyeOff, false, 26.0)
-                        .on_hover_text(s.hide_ui_tip)
-                        .clicked()
-                    {
-                        state.hide_ui = true;
                     }
 
                     widgets::bar_divider(ui, dark);
@@ -482,7 +472,14 @@ fn draw_params_tab(ui: &mut egui::Ui, state: &mut PlayerState, inner_w: f32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         let search_w = (inner_w - 30.0).max(120.0);
-        widgets::dcc_search_box(ui, dark, &mut state.param_search, s.search_params, search_w);
+        widgets::dcc_search_box(
+            ui,
+            dark,
+            &mut state.param_search,
+            s.search_params,
+            s.clear_search_tip,
+            search_w,
+        );
         if widgets::icon_button(ui, dark, "params_reset_all", Icon::Reset, false, 24.0)
             .on_hover_text(s.reset_all_tip)
             .clicked()
@@ -942,7 +939,6 @@ fn draw_options_tab(ui: &mut egui::Ui, state: &mut PlayerState, actions: &mut Ui
                     ("Tab", s.sc_panel),
                     ("D", s.sc_transparent),
                     ("T", s.sc_topmost),
-                    ("H", s.sc_hide_ui),
                     ("R", s.sc_reset),
                     ("Esc", s.sc_esc),
                 ] {

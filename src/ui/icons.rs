@@ -11,10 +11,11 @@ pub enum Icon {
     Reset,
     Fit,
     Pin(bool),
-    Backdrop,
-    Transparent,
-    Eye,
-    EyeOff,
+    BgSolidDark,
+    BgSolidLight,
+    BgChecker,
+    BgTransparent,
+    Check,
     Sliders,
     Search,
     Sun,
@@ -87,65 +88,68 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, tint: Color32) {
             }
         }
         Icon::Pin(pinned) => {
-            // Diagonal thumbtack
-            let head = vec![pt(7.2, 3.2), pt(14.8, 10.8), pt(12.2, 11.8), pt(6.2, 5.8)];
+            // Classic upright pushpin (图钉): flat cap, tapered barrel, wide flange, crisp needle.
+            let body = vec![
+                pt(5.4, 2.8),
+                pt(12.6, 2.8),
+                pt(11.4, 4.5),
+                pt(12.0, 9.4),
+                pt(14.0, 10.6),
+                pt(4.0, 10.6),
+                pt(6.0, 9.4),
+                pt(6.6, 4.5),
+            ];
             if pinned {
-                painter.add(Shape::convex_polygon(head, tint, Stroke::NONE));
+                painter.add(Shape::convex_polygon(
+                    vec![pt(5.4, 2.8), pt(12.6, 2.8), pt(11.6, 4.6), pt(6.4, 4.6)],
+                    tint,
+                    Stroke::NONE,
+                ));
+                painter.add(Shape::convex_polygon(
+                    vec![pt(6.6, 4.4), pt(11.4, 4.4), pt(12.2, 9.6), pt(5.8, 9.6)],
+                    tint,
+                    Stroke::NONE,
+                ));
+                painter.rect_filled(
+                    Rect::from_min_max(pt(3.8, 9.2), pt(14.2, 11.0)),
+                    CornerRadius::same(1),
+                    tint,
+                );
             } else {
-                painter.add(Shape::closed_line(head, stroke));
+                painter.add(Shape::closed_line(body, stroke));
             }
-            painter.line_segment([pt(7.8, 10.2), pt(3.2, 14.8)], stroke);
-            painter.line_segment([pt(9.6, 4.4), pt(13.6, 8.4)], fine);
+            // Crisp vertical needle tip
+            painter.line_segment([pt(9.0, 10.6), pt(9.0, 15.8)], stroke);
         }
-        Icon::Backdrop => {
-            let box_r = Rect::from_min_max(pt(3.0, 3.0), pt(15.0, 15.0));
+        Icon::BgSolidDark => {
+            let box_r = Rect::from_min_max(pt(2.6, 2.6), pt(15.4, 15.4));
+            painter.rect_filled(box_r, CornerRadius::same(2), Color32::from_rgb(0x1E, 0x1F, 0x22));
             painter.rect_stroke(box_r, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
-            // Half-diagonal fill representing background switch
-            let tri = vec![pt(3.4, 14.6), pt(14.6, 3.4), pt(14.6, 14.6)];
-            painter.add(Shape::convex_polygon(
-                tri,
-                Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 110),
-                Stroke::NONE,
+        }
+        Icon::BgSolidLight => {
+            let box_r = Rect::from_min_max(pt(2.6, 2.6), pt(15.4, 15.4));
+            painter.rect_filled(box_r, CornerRadius::same(2), Color32::from_rgb(0xE8, 0xEA, 0xED));
+            painter.rect_stroke(box_r, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+        }
+        Icon::BgChecker => {
+            let box_r = Rect::from_min_max(pt(2.6, 2.6), pt(15.4, 15.4));
+            let soft = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 155);
+            painter.rect_filled(Rect::from_min_max(pt(3.4, 3.4), pt(9.0, 9.0)), 0.0, soft);
+            painter.rect_filled(Rect::from_min_max(pt(9.0, 9.0), pt(14.6, 14.6)), 0.0, soft);
+            painter.rect_stroke(box_r, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+        }
+        Icon::BgTransparent => {
+            // Empty outline box with subtle diagonal slash — matches CanvasBackgroundKind.TRANSPARENT
+            let box_r = Rect::from_min_max(pt(2.6, 2.6), pt(15.4, 15.4));
+            painter.rect_stroke(box_r, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            let soft = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 130);
+            painter.line_segment([pt(4.2, 13.8), pt(13.8, 4.2)], Stroke::new(fine.width, soft));
+        }
+        Icon::Check => {
+            painter.add(Shape::line(
+                vec![pt(3.6, 9.4), pt(7.4, 13.2), pt(14.6, 5.0)],
+                stroke,
             ));
-        }
-        Icon::Transparent => {
-            let box_r = Rect::from_min_max(pt(3.0, 3.0), pt(15.0, 15.0));
-            painter.rect_stroke(box_r, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
-            // 2x2 mini checker inside
-            let soft = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 150);
-            painter.rect_filled(Rect::from_min_max(pt(4.0, 4.0), pt(9.0, 9.0)), 0.0, soft);
-            painter.rect_filled(Rect::from_min_max(pt(9.0, 9.0), pt(14.0, 14.0)), 0.0, soft);
-        }
-        Icon::Eye => {
-            let segs = 14;
-            let mut top = Vec::with_capacity(segs + 1);
-            let mut bot = Vec::with_capacity(segs + 1);
-            for i in 0..=segs {
-                let t = i as f32 / segs as f32;
-                let x = 2.2 + 13.6 * t;
-                let curve = (t * std::f32::consts::PI).sin() * 4.2;
-                top.push(pt(x, 9.0 - curve));
-                bot.push(pt(x, 9.0 + curve));
-            }
-            painter.add(Shape::line(top, stroke));
-            painter.add(Shape::line(bot, stroke));
-            painter.circle_filled(pt(9.0, 9.0), 2.1 * s, tint);
-        }
-        Icon::EyeOff => {
-            let segs = 12;
-            let mut top = Vec::with_capacity(segs + 1);
-            let mut bot = Vec::with_capacity(segs + 1);
-            for i in 0..=segs {
-                let t = i as f32 / segs as f32;
-                let x = 2.4 + 13.2 * t;
-                let curve = (t * std::f32::consts::PI).sin() * 3.8;
-                top.push(pt(x, 9.0 - curve));
-                bot.push(pt(x, 9.0 + curve));
-            }
-            let dim = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 165);
-            painter.add(Shape::line(top, Stroke::new(fine.width, dim)));
-            painter.add(Shape::line(bot, Stroke::new(fine.width, dim)));
-            painter.line_segment([pt(3.2, 3.2), pt(14.8, 14.8)], stroke);
         }
         Icon::Sliders => {
             // 3 horizontal slider tracks with offset knobs

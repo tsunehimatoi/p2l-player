@@ -14,6 +14,13 @@ pub enum BackgroundMode {
 }
 
 impl BackgroundMode {
+    pub const ALL: [BackgroundMode; 4] = [
+        BackgroundMode::Dark,
+        BackgroundMode::Light,
+        BackgroundMode::Checker,
+        BackgroundMode::Transparent,
+    ];
+
     pub fn label(self, lang: Language) -> &'static str {
         let s = i18n::tr(lang);
         match self {
@@ -21,14 +28,6 @@ impl BackgroundMode {
             Self::Light => s.bg_light,
             Self::Checker => s.bg_checker,
             Self::Transparent => s.bg_clear,
-        }
-    }
-
-    pub fn next_opaque(self) -> Self {
-        match self {
-            Self::Dark => Self::Checker,
-            Self::Checker => Self::Light,
-            Self::Light | Self::Transparent => Self::Dark,
         }
     }
 }
@@ -340,7 +339,6 @@ pub struct PlayerState {
     // Window & Transparent Desktop mode
     pub transparent_desktop: bool,
     pub always_on_top: bool,
-    pub hide_ui: bool,
     pub model_opacity: f32,
 
     // Playback & simulation toggles
@@ -378,7 +376,6 @@ impl Default for PlayerState {
             language: Language::detect_system(),
             transparent_desktop: false,
             always_on_top: false,
-            hide_ui: false,
             model_opacity: 1.0,
             playing: true,
             playback_speed: 1.0,
@@ -693,6 +690,16 @@ impl PlayerState {
         }
     }
 
+    pub fn set_background_mode(&mut self, mode: BackgroundMode) {
+        if mode == BackgroundMode::Transparent {
+            self.set_transparent_desktop(true);
+        } else {
+            self.pre_transparent_bg = mode;
+            self.transparent_desktop = false;
+            self.background = mode;
+        }
+    }
+
     pub fn set_transparent_desktop(&mut self, enabled: bool) {
         if self.transparent_desktop == enabled {
             return;
@@ -713,7 +720,6 @@ impl PlayerState {
             } else {
                 self.pre_transparent_bg
             };
-            self.hide_ui = false;
         }
     }
 

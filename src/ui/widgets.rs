@@ -744,7 +744,14 @@ pub fn dcc_toggle_row(ui: &mut Ui, dark: bool, id_salt: &str, label: &str, value
 }
 
 /// Recessed search box with crisp vector Search icon and inline clear button.
-pub fn dcc_search_box(ui: &mut Ui, dark: bool, text: &mut String, placeholder: &str, width: f32) {
+pub fn dcc_search_box(
+    ui: &mut Ui,
+    dark: bool,
+    text: &mut String,
+    placeholder: &str,
+    clear_tip: &str,
+    width: f32,
+) {
     let p = theme::palette(dark);
     let frame = egui::Frame::new()
         .fill(p.input_bg)
@@ -769,7 +776,10 @@ pub fn dcc_search_box(ui: &mut Ui, dark: bool, text: &mut String, placeholder: &
                     .hint_text(placeholder),
             );
             if !text.is_empty() {
-                if icon_button(ui, dark, "search_clear", Icon::Close, false, 16.0).clicked() {
+                if icon_button(ui, dark, "search_clear", Icon::Close, false, 16.0)
+                    .on_hover_text(clear_tip)
+                    .clicked()
+                {
                     text.clear();
                 }
             } else {
@@ -777,6 +787,57 @@ pub fn dcc_search_box(ui: &mut Ui, dark: bool, text: &mut String, placeholder: &
             }
         });
     });
+}
+
+/// Editor-style dropdown menu row with leading 14px icon, label, and trailing checkmark when checked.
+pub fn dcc_menu_item(
+    ui: &mut Ui,
+    dark: bool,
+    id_salt: impl std::hash::Hash,
+    icon: Icon,
+    label: &str,
+    checked: bool,
+) -> Response {
+    let p = theme::palette(dark);
+    let width = ui.available_width().max(136.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 25.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+
+    if ui.is_rect_visible(rect) {
+        let id = ui.make_persistent_id(id_salt);
+        let hover_t = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), MOTION_INSTANT);
+        let bg = lerp_color(
+            if checked {
+                with_alpha(p.selection, 165)
+            } else {
+                Color32::TRANSPARENT
+            },
+            p.control_hover,
+            hover_t,
+        );
+        if bg.a() > 0 {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(theme::CORNER_CONTROL), bg);
+        }
+
+        let fg = if checked { p.selection_text } else { p.text_primary };
+        let ic_rect = icon_rect_centered(Pos2::new(rect.left() + 13.0, rect.center().y), 13.0);
+        paint_icon(ui.painter(), ic_rect, icon, fg);
+
+        ui.painter().text(
+            Pos2::new(rect.left() + 26.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(11.5),
+            fg,
+        );
+
+        if checked {
+            let ck_rect = icon_rect_centered(Pos2::new(rect.right() - 12.0, rect.center().y), 12.0);
+            paint_icon(ui.painter(), ck_rect, Icon::Check, p.accent);
+        }
+    }
+    resp
 }
 
 /// Right-aligned fixed-width tabular numeric readout pill for parameter values.

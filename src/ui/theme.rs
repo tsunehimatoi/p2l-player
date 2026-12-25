@@ -100,6 +100,8 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     let p = palette(dark);
 
     let mut style = Style::default();
+    style.interaction.tooltip_delay = 0.25;
+    style.interaction.show_tooltips_only_when_still = false;
     style.spacing.item_spacing = egui::vec2(SPACING_GAP, SPACING_GAP);
     style.spacing.button_padding = egui::vec2(7.0, 3.0);
     style.spacing.slider_width = 128.0;
