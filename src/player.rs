@@ -163,6 +163,7 @@ impl LoadedRig {
             .ok_or_else(|| "Model path is not valid UTF-8".to_string())?;
         let c_path = CString::new(path_str).map_err(|_| "Model path contains interior NUL".to_string())?;
 
+        let t_load = std::time::Instant::now();
         let mut err_buf = vec![0u8; 512];
         let handle = unsafe {
             ffi::p2l_rig_load_file(
@@ -172,6 +173,7 @@ impl LoadedRig {
                 err_buf.len(),
             )
         };
+        crate::prof::span_ms("worker:p2l_rig_load_file", t_load);
         if handle.is_null() {
             let msg = c_buf_to_string(&err_buf);
             return Err(if msg.is_empty() {
@@ -188,7 +190,9 @@ impl LoadedRig {
         } else {
             path.parent()
         };
+        let t_tex = std::time::Instant::now();
         let pending_pages = decode_rig_textures(handle, base_dir);
+        crate::prof::span_ms("worker:decode_rig_textures", t_tex);
         let meta = inspect_rig_meta(handle, path);
 
         Ok(Self {
@@ -397,6 +401,22 @@ impl Default for PlayerState {
             last_hit_label: None,
         }
     }
+}
+
+/// Initializes the default Cubism Core search once off the main thread during cold startup.
+pub fn init_cubism_core_auto() -> u32 {
+    static AUTO_INIT: std::sync::Once = std::sync::Once::new();
+    AUTO_INIT.call_once(|| {
+        let mut err_buf = [0u8; 128];
+        unsafe {
+            let _ = ffi::p2l_set_cubism_core(
+                ptr::null(),
+                err_buf.as_mut_ptr() as *mut c_char,
+                err_buf.len(),
+            );
+        }
+    });
+    ffi::p2l_cubism_core_version()
 }
 
 impl PlayerState {

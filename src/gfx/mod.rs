@@ -30,15 +30,70 @@ type InnerRenderer = metal::MetalRenderer;
 #[cfg(all(unix, not(target_os = "macos")))]
 type InnerRenderer = gl::GlRenderer;
 
+pub struct PreinitGpu {
+    #[cfg(target_os = "windows")]
+    handle: Option<std::thread::JoinHandle<Result<d3d12::D3d12Core, String>>>,
+    #[cfg(target_os = "macos")]
+    handle: Option<std::thread::JoinHandle<Result<metal::MetalCore, String>>>,
+}
+
+impl PreinitGpu {
+    /// Starts window-independent GPU device, pipeline, and `p2l_gpu` initialization on a
+    /// background thread at process start so it overlaps with event loop & window creation.
+    pub fn start() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            let handle = std::thread::spawn(d3d12::D3d12Core::new);
+            Self {
+                handle: Some(handle),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let handle = std::thread::spawn(metal::MetalCore::new);
+            Self {
+                handle: Some(handle),
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            Self {}
+        }
+    }
+}
+
 pub struct Renderer {
     inner: InnerRenderer,
 }
 
 impl Renderer {
-    pub fn new(window: &Window, width: u32, height: u32) -> Result<Self, String> {
-        Ok(Self {
-            inner: InnerRenderer::new(window, width, height)?,
-        })
+    pub fn new(window: &Window, width: u32, height: u32, preinit: Option<PreinitGpu>) -> Result<Self, String> {
+        #[cfg(target_os = "windows")]
+        let inner = {
+            let core = match preinit.and_then(|mut p| p.handle.take()) {
+                Some(h) => h
+                    .join()
+                    .map_err(|_| "GPU pre-init thread panicked".to_string())??,
+                None => d3d12::D3d12Core::new()?,
+            };
+            d3d12::D3d12Renderer::from_core(core, window, width, height)?
+        };
+        #[cfg(target_os = "macos")]
+        let inner = {
+            let core = match preinit.and_then(|mut p| p.handle.take()) {
+                Some(h) => h
+                    .join()
+                    .map_err(|_| "GPU pre-init thread panicked".to_string())??,
+                None => metal::MetalCore::new()?,
+            };
+            metal::MetalRenderer::from_core(core, window, width, height)?
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let inner = {
+            let _ = preinit;
+            InnerRenderer::new(window, width, height)?
+        };
+        Ok(Self { inner })
     }
 
     pub fn backend_name(&self) -> String {

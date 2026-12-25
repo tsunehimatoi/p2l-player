@@ -9,6 +9,7 @@ use std::ffi::{c_char, CStr};
 use std::mem::{size_of, ManuallyDrop};
 use std::ptr;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
+#[cfg(not(p2l_player_precompiled_shaders))]
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -60,7 +61,7 @@ impl FrameCtx {
         let align = align.max(1);
         let offset = (self.upload_used + align - 1) & !(align - 1);
         if offset + size > self.upload_cap {
-            let new_cap = ((offset + size).max(self.upload_cap * 2)).next_power_of_two().max(4 * 1024 * 1024);
+            let new_cap = ((offset + size).max(self.upload_cap * 2)).next_power_of_two().max(512 * 1024);
             let old = std::mem::replace(&mut self.upload_buf, create_upload_buffer(device, new_cap)?);
             self.retired.push(old);
             self.upload_ptr = map_buffer(&self.upload_buf)?;
@@ -73,6 +74,159 @@ impl FrameCtx {
         let gpu_va = unsafe { self.upload_buf.GetGPUVirtualAddress() } + offset as u64;
         let cpu = unsafe { self.upload_ptr.add(offset) };
         Ok((offset as u64, cpu, gpu_va))
+    }
+}
+
+/// Window-independent D3D12 device, pipelines, DirectComposition device, and `p2l_gpu` context.
+/// Created on a background thread at process start while `EventLoop::build()` and `create_window()` run.
+pub struct D3d12Core {
+    factory: IDXGIFactory4,
+    device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+    dcomp_device: IDCompositionDevice,
+    dcomp_visual: IDCompositionVisual,
+    rtv_heap: ID3D12DescriptorHeap,
+    rtv_stride: u32,
+    srv_heap: ID3D12DescriptorHeap,
+    srv_stride: u32,
+    cmd_list: ID3D12GraphicsCommandList,
+    frames: [FrameCtx; FRAME_COUNT],
+    fence: ID3D12Fence,
+    fence_event: HANDLE,
+    root_sig: ID3D12RootSignature,
+    pso_ui: ID3D12PipelineState,
+    pso_blit: ID3D12PipelineState,
+    pso_checker: ID3D12PipelineState,
+    p2l_gpu: *mut GpuDevice,
+    p2l_target: *mut GpuRenderTarget,
+    adapter_label: String,
+}
+
+// Safety: `D3d12Core` is constructed exclusively on one worker thread and transferred once to the
+// main render thread before any rendering or swapchain attachment occurs.
+unsafe impl Send for D3d12Core {}
+
+impl D3d12Core {
+    pub fn new() -> Result<Self, String> {
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
+            .map_err(|e| format!("CreateDXGIFactory2 failed: {e}"))?;
+
+        let t_dev = std::time::Instant::now();
+        let (device, adapter_label) = create_device(&factory)?;
+        crate::prof::span_ms("d3d12:create_device", t_dev);
+
+        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+            NodeMask: 0,
+        };
+        let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&queue_desc) }
+            .map_err(|e| format!("CreateCommandQueue failed: {e}"))?;
+
+        let dcomp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice(None) }
+            .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?;
+        let dcomp_visual = unsafe { dcomp_device.CreateVisual() }
+            .map_err(|e| format!("CreateVisual failed: {e}"))?;
+
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: FRAME_COUNT as u32,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .map_err(|e| format!("Create RTV heap failed: {e}"))?;
+        let rtv_stride = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) };
+
+        let srv_heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: MAX_SRV_SLOTS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .map_err(|e| format!("Create SRV heap failed: {e}"))?;
+        let srv_stride = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+
+        let frame0 = create_frame_ctx(&device)?;
+        let frame1 = create_frame_ctx(&device)?;
+        let cmd_list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &frame0.allocator, None)
+        }
+        .map_err(|e| format!("CreateCommandList failed: {e}"))?;
+        unsafe { cmd_list.Close() }.map_err(|e| format!("Close cmd_list failed: {e}"))?;
+
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+            .map_err(|e| format!("CreateFence failed: {e}"))?;
+        let fence_event = unsafe { CreateEventW(None, false, false, None) }
+            .map_err(|e| format!("CreateEventW failed: {e}"))?;
+
+        let t_pipe = std::time::Instant::now();
+        let (root_sig, pso_ui, pso_blit, pso_checker) = create_pipelines(&device)?;
+        crate::prof::span_ms("d3d12:host_pipelines", t_pipe);
+
+        // Hook `p2l_gpu` directly onto our exact same ID3D12Device + ID3D12CommandQueue (zero copy!).
+        let t_p2l = std::time::Instant::now();
+        let mut err_buf = vec![0u8; 256];
+        let p2l_gpu = unsafe {
+            ffi::p2l_gpu_create_d3d12(
+                device.as_raw() as u64,
+                queue.as_raw() as u64,
+                err_buf.as_mut_ptr() as *mut c_char,
+                err_buf.len(),
+            )
+        };
+        crate::prof::span_ms("d3d12:p2l_gpu_create_d3d12", t_p2l);
+        if p2l_gpu.is_null() {
+            let end = err_buf.iter().position(|&b| b == 0).unwrap_or(err_buf.len());
+            let msg = String::from_utf8_lossy(&err_buf[..end]);
+            unsafe { let _ = CloseHandle(fence_event); }
+            return Err(format!("p2l_gpu_create_d3d12 failed: {msg}"));
+        }
+        let p2l_target = unsafe { ffi::p2l_gpu_target_create(p2l_gpu) };
+        if p2l_target.is_null() {
+            unsafe {
+                ffi::p2l_gpu_destroy(p2l_gpu);
+                let _ = CloseHandle(fence_event);
+            }
+            return Err("p2l_gpu_target_create failed".to_string());
+        }
+
+        let gpu_label = unsafe {
+            let p = ffi::p2l_gpu_adapter_name(p2l_gpu);
+            if p.is_null() {
+                adapter_label
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+
+        crate::prof::mark("d3d12:core_ready");
+        Ok(Self {
+            factory,
+            device,
+            queue,
+            dcomp_device,
+            dcomp_visual,
+            rtv_heap,
+            rtv_stride,
+            srv_heap,
+            srv_stride,
+            cmd_list,
+            frames: [frame0, frame1],
+            fence,
+            fence_event,
+            root_sig,
+            pso_ui,
+            pso_blit,
+            pso_checker,
+            p2l_gpu,
+            p2l_target,
+            adapter_label: format!("D3D12 · {gpu_label}"),
+        })
     }
 }
 
@@ -117,27 +271,15 @@ pub struct D3d12Renderer {
     width: u32,
     height: u32,
     adapter_label: String,
+    first_present_done: bool,
 }
 
 impl D3d12Renderer {
-    pub fn new(window: &Window, width: u32, height: u32) -> Result<Self, String> {
+    pub fn from_core(core: D3d12Core, window: &Window, width: u32, height: u32) -> Result<Self, String> {
+        let t_sc = std::time::Instant::now();
         let hwnd = extract_hwnd(window)?;
         let w = width.max(1);
         let h = height.max(1);
-
-        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
-            .map_err(|e| format!("CreateDXGIFactory2 failed: {e}"))?;
-
-        let (device, adapter_label) = create_device(&factory)?;
-
-        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
-            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
-            NodeMask: 0,
-        };
-        let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&queue_desc) }
-            .map_err(|e| format!("CreateCommandQueue failed: {e}"))?;
 
         // DirectComposition swap chain for true per-pixel alpha transparency on Windows 10/11.
         let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -153,133 +295,62 @@ impl D3d12Renderer {
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
             Flags: 0,
         };
-        let sc1: IDXGISwapChain1 = unsafe { factory.CreateSwapChainForComposition(&queue, &sc_desc, None) }
+        let sc1: IDXGISwapChain1 = unsafe { core.factory.CreateSwapChainForComposition(&core.queue, &sc_desc, None) }
             .map_err(|e| format!("CreateSwapChainForComposition failed: {e}"))?;
         let swap_chain: IDXGISwapChain3 = sc1
             .cast()
             .map_err(|e| format!("IDXGISwapChain3 cast failed: {e}"))?;
 
-        let dcomp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice(None) }
-            .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?;
-        let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(hwnd, true) }
+        let dcomp_target = unsafe { core.dcomp_device.CreateTargetForHwnd(hwnd, true) }
             .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
-        let dcomp_visual = unsafe { dcomp_device.CreateVisual() }
-            .map_err(|e| format!("CreateVisual failed: {e}"))?;
         unsafe {
-            dcomp_visual
+            core.dcomp_visual
                 .SetContent(&swap_chain)
                 .map_err(|e| format!("SetContent failed: {e}"))?;
             dcomp_target
-                .SetRoot(&dcomp_visual)
+                .SetRoot(&core.dcomp_visual)
                 .map_err(|e| format!("SetRoot failed: {e}"))?;
-            dcomp_device
+            core.dcomp_device
                 .Commit()
                 .map_err(|e| format!("DComp Commit failed: {e}"))?;
         }
 
-        // RTV heap (for swap chain backbuffers)
-        let rtv_heap: ID3D12DescriptorHeap = unsafe {
-            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                NumDescriptors: FRAME_COUNT as u32,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-                NodeMask: 0,
-            })
-        }
-        .map_err(|e| format!("Create RTV heap failed: {e}"))?;
-        let rtv_stride = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) };
-
-        // Shader-visible SRV heap: slot 0 = p2l_gpu resolved rig texture, slots 1.. = egui textures.
-        let srv_heap: ID3D12DescriptorHeap = unsafe {
-            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: MAX_SRV_SLOTS,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                NodeMask: 0,
-            })
-        }
-        .map_err(|e| format!("Create SRV heap failed: {e}"))?;
-        let srv_stride = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
-
         let mut backbuffers: [Option<ID3D12Resource>; FRAME_COUNT] = [None, None];
-        create_backbuffer_rtvs(&device, &swap_chain, &rtv_heap, rtv_stride, &mut backbuffers)?;
-
-        let frame0 = create_frame_ctx(&device)?;
-        let frame1 = create_frame_ctx(&device)?;
-        let cmd_list: ID3D12GraphicsCommandList = unsafe {
-            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &frame0.allocator, None)
-        }
-        .map_err(|e| format!("CreateCommandList failed: {e}"))?;
-        unsafe { cmd_list.Close() }.map_err(|e| format!("Close cmd_list failed: {e}"))?;
-
-        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
-            .map_err(|e| format!("CreateFence failed: {e}"))?;
-        let fence_event = unsafe { CreateEventW(None, false, false, None) }
-            .map_err(|e| format!("CreateEventW failed: {e}"))?;
-
-        let (root_sig, pso_ui, pso_blit, pso_checker) = create_pipelines(&device)?;
-
-        // Hook `p2l_gpu` directly onto our exact same ID3D12Device + ID3D12CommandQueue (zero copy!).
-        let mut err_buf = vec![0u8; 256];
-        let p2l_gpu = unsafe {
-            ffi::p2l_gpu_create_d3d12(
-                device.as_raw() as u64,
-                queue.as_raw() as u64,
-                err_buf.as_mut_ptr() as *mut c_char,
-                err_buf.len(),
-            )
-        };
-        if p2l_gpu.is_null() {
-            let end = err_buf.iter().position(|&b| b == 0).unwrap_or(err_buf.len());
-            let msg = String::from_utf8_lossy(&err_buf[..end]);
-            return Err(format!("p2l_gpu_create_d3d12 failed: {msg}"));
-        }
-        let p2l_target = unsafe { ffi::p2l_gpu_target_create(p2l_gpu) };
-        if p2l_target.is_null() {
-            unsafe { ffi::p2l_gpu_destroy(p2l_gpu) };
-            return Err("p2l_gpu_target_create failed".to_string());
-        }
-
-        let gpu_label = unsafe {
-            let p = ffi::p2l_gpu_adapter_name(p2l_gpu);
-            if p.is_null() {
-                adapter_label
-            } else {
-                CStr::from_ptr(p).to_string_lossy().into_owned()
-            }
-        };
+        create_backbuffer_rtvs(&core.device, &swap_chain, &core.rtv_heap, core.rtv_stride, &mut backbuffers)?;
+        crate::prof::span_ms("d3d12:swapchain_attach", t_sc);
 
         Ok(Self {
-            device,
-            queue,
+            device: core.device,
+            queue: core.queue,
             swap_chain,
-            _dcomp_device: dcomp_device,
+            _dcomp_device: core.dcomp_device,
             _dcomp_target: dcomp_target,
-            _dcomp_visual: dcomp_visual,
-            rtv_heap,
-            rtv_stride,
+            _dcomp_visual: core.dcomp_visual,
+            rtv_heap: core.rtv_heap,
+            rtv_stride: core.rtv_stride,
             backbuffers,
-            srv_heap,
-            srv_stride,
+            srv_heap: core.srv_heap,
+            srv_stride: core.srv_stride,
             next_srv_slot: 1,
             free_srv_slots: Vec::new(),
-            cmd_list,
-            frames: [frame0, frame1],
-            fence,
-            fence_event,
+            cmd_list: core.cmd_list,
+            frames: core.frames,
+            fence: core.fence,
+            fence_event: core.fence_event,
             fence_counter: 0,
-            root_sig,
-            pso_ui,
-            pso_blit,
-            pso_checker,
-            p2l_gpu,
-            p2l_target,
+            root_sig: core.root_sig,
+            pso_ui: core.pso_ui,
+            pso_blit: core.pso_blit,
+            pso_checker: core.pso_checker,
+            p2l_gpu: core.p2l_gpu,
+            p2l_target: core.p2l_target,
             p2l_pages: Vec::new(),
             cached_rig_tex_ptr: 0,
             egui_textures: HashMap::new(),
             width: w,
             height: h,
-            adapter_label: format!("D3D12 · {gpu_label}"),
+            adapter_label: core.adapter_label,
+            first_present_done: false,
         })
     }
 
@@ -356,10 +427,10 @@ impl D3d12Renderer {
                 Some(p) if p.width > 0 && p.height > 0 => unsafe {
                     ffi::p2l_gpu_upload_texture(
                         self.p2l_gpu,
-                        p.rgba_straight.as_ptr(),
+                        p.bgra_premul.as_ptr(),
                         p.width,
                         p.height,
-                        p2l_runtime::gpu::PIXEL_RGBA8_STRAIGHT,
+                        p2l_runtime::gpu::PIXEL_BGRA8_PREMUL,
                         true,
                         p2l_runtime::gpu::FILTER_TRILINEAR,
                     )
@@ -775,7 +846,9 @@ impl D3d12Renderer {
                 .map_err(|e| format!("CommandList Close failed: {e}"))?;
             let list: ID3D12CommandList = self.cmd_list.cast().map_err(|e| e.to_string())?;
             self.queue.ExecuteCommandLists(&[Some(list)]);
-            let _ = self.swap_chain.Present(1, DXGI_PRESENT(0));
+            let sync_interval = if self.first_present_done { 1 } else { 0 };
+            self.first_present_done = true;
+            let _ = self.swap_chain.Present(sync_interval, DXGI_PRESENT(0));
             self.fence_counter += 1;
             let fv = self.fence_counter;
             let _ = self.queue.Signal(&self.fence, fv);
@@ -876,7 +949,7 @@ fn create_frame_ctx(device: &ID3D12Device) -> Result<FrameCtx, String> {
     let allocator: ID3D12CommandAllocator =
         unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
             .map_err(|e| format!("CreateCommandAllocator failed: {e}"))?;
-    let cap = 4 * 1024 * 1024;
+    let cap = 256 * 1024;
     let upload_buf = create_upload_buffer(device, cap)?;
     let upload_ptr = map_buffer(&upload_buf)?;
     Ok(FrameCtx {
@@ -1063,6 +1136,7 @@ fn transition_barrier(
     }
 }
 
+#[cfg(not(p2l_player_precompiled_shaders))]
 fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<ID3DBlob, String> {
     let entry_c = std::ffi::CString::new(entry).unwrap();
     let target_c = std::ffi::CString::new(target).unwrap();
@@ -1095,6 +1169,7 @@ fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<ID3DBlob, Str
     Ok(code.unwrap())
 }
 
+#[cfg(not(p2l_player_precompiled_shaders))]
 fn blob_bytecode(blob: &ID3DBlob) -> D3D12_SHADER_BYTECODE {
     unsafe {
         D3D12_SHADER_BYTECODE {
@@ -1104,76 +1179,16 @@ fn blob_bytecode(blob: &ID3DBlob) -> D3D12_SHADER_BYTECODE {
     }
 }
 
-const SHADERS_HLSL: &str = r#"
-cbuffer RootParams : register(b0) {
-    float4 u_params;
-};
-Texture2D<float4> u_tex : register(t0);
-SamplerState u_samp : register(s0);
-
-struct UiIn {
-    float2 pos : POSITION;
-    float2 uv  : TEXCOORD0;
-    float4 col : COLOR0;
-};
-struct UiOut {
-    float4 pos : SV_Position;
-    float2 uv  : TEXCOORD0;
-    float4 col : COLOR0;
-};
-
-UiOut vs_ui(UiIn i) {
-    UiOut o;
-    float2 ndc = float2(
-        2.0 * i.pos.x / max(u_params.x, 1.0) - 1.0,
-        1.0 - 2.0 * i.pos.y / max(u_params.y, 1.0)
-    );
-    o.pos = float4(ndc, 0.0, 1.0);
-    o.uv = i.uv;
-    o.col = i.col;
-    return o;
+#[cfg(p2l_player_precompiled_shaders)]
+fn slice_bytecode(bytes: &'static [u8]) -> D3D12_SHADER_BYTECODE {
+    D3D12_SHADER_BYTECODE {
+        pShaderBytecode: bytes.as_ptr() as *const _,
+        BytecodeLength: bytes.len(),
+    }
 }
 
-float4 ps_ui(UiOut i) : SV_Target {
-    float4 c = saturate(u_tex.Sample(u_samp, i.uv) * i.col);
-    c.rgb = min(c.rgb, c.a);
-    return c;
-}
-
-struct QuadOut {
-    float4 pos : SV_Position;
-    float2 uv  : TEXCOORD0;
-};
-
-QuadOut vs_quad(uint vid : SV_VertexID) {
-    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? -3.0 : 1.0);
-    float2 uv = float2((vid == 1) ? 2.0 : 0.0, (vid == 2) ? 2.0 : 0.0);
-    QuadOut o;
-    o.pos = float4(p, 0.0, 1.0);
-    o.uv = uv;
-    return o;
-}
-
-float4 ps_blit(QuadOut i) : SV_Target {
-    float4 c = saturate(u_tex.Sample(u_samp, i.uv * u_params.xy));
-    // Guarantee strictly valid premultiplied alpha (rgb <= a) for DirectComposition DWM blending,
-    // including additive Live2D layers over transparent desktop pixels.
-    c.a = max(c.a, max(c.r, max(c.g, c.b)));
-    return c;
-}
-
-float4 ps_checker(QuadOut i) : SV_Target {
-    float2 cell = floor(i.pos.xy / max(u_params.z, 4.0));
-    float parity = fmod(cell.x + cell.y, 2.0);
-    float3 dark_a = float3(0.1882, 0.1961, 0.2118);
-    float3 dark_b = float3(0.2275, 0.2392, 0.2588);
-    float3 light_a = float3(0.8706, 0.8824, 0.9020);
-    float3 light_b = float3(0.9255, 0.9333, 0.9451);
-    float3 a = (u_params.w > 0.5) ? dark_a : light_a;
-    float3 b = (u_params.w > 0.5) ? dark_b : light_b;
-    return float4(lerp(a, b, parity), 1.0);
-}
-"#;
+#[cfg(not(p2l_player_precompiled_shaders))]
+const SHADERS_HLSL: &str = include_str!("shaders.hlsl");
 
 fn create_pipelines(
     device: &ID3D12Device,
@@ -1242,11 +1257,30 @@ fn create_pipelines(
     }
     .map_err(|e| format!("CreateRootSignature failed: {e}"))?;
 
-    let vs_ui = compile_hlsl(SHADERS_HLSL, "vs_ui", "vs_5_0")?;
-    let ps_ui = compile_hlsl(SHADERS_HLSL, "ps_ui", "ps_5_0")?;
-    let vs_quad = compile_hlsl(SHADERS_HLSL, "vs_quad", "vs_5_0")?;
-    let ps_blit = compile_hlsl(SHADERS_HLSL, "ps_blit", "ps_5_0")?;
-    let ps_checker = compile_hlsl(SHADERS_HLSL, "ps_checker", "ps_5_0")?;
+    #[cfg(not(p2l_player_precompiled_shaders))]
+    let (vs_ui_b, ps_ui_b, vs_quad_b, ps_blit_b, ps_checker_b) = (
+        compile_hlsl(SHADERS_HLSL, "vs_ui", "vs_5_0")?,
+        compile_hlsl(SHADERS_HLSL, "ps_ui", "ps_5_0")?,
+        compile_hlsl(SHADERS_HLSL, "vs_quad", "vs_5_0")?,
+        compile_hlsl(SHADERS_HLSL, "ps_blit", "ps_5_0")?,
+        compile_hlsl(SHADERS_HLSL, "ps_checker", "ps_5_0")?,
+    );
+    #[cfg(not(p2l_player_precompiled_shaders))]
+    let (bc_vs_ui, bc_ps_ui, bc_vs_quad, bc_ps_blit, bc_ps_checker) = (
+        blob_bytecode(&vs_ui_b),
+        blob_bytecode(&ps_ui_b),
+        blob_bytecode(&vs_quad_b),
+        blob_bytecode(&ps_blit_b),
+        blob_bytecode(&ps_checker_b),
+    );
+    #[cfg(p2l_player_precompiled_shaders)]
+    let (bc_vs_ui, bc_ps_ui, bc_vs_quad, bc_ps_blit, bc_ps_checker) = (
+        slice_bytecode(include_bytes!(concat!(env!("OUT_DIR"), "/vs_ui.dxbc"))),
+        slice_bytecode(include_bytes!(concat!(env!("OUT_DIR"), "/ps_ui.dxbc"))),
+        slice_bytecode(include_bytes!(concat!(env!("OUT_DIR"), "/vs_quad.dxbc"))),
+        slice_bytecode(include_bytes!(concat!(env!("OUT_DIR"), "/ps_blit.dxbc"))),
+        slice_bytecode(include_bytes!(concat!(env!("OUT_DIR"), "/ps_checker.dxbc"))),
+    );
 
     let premul_blend = D3D12_RENDER_TARGET_BLEND_DESC {
         BlendEnable: true.into(),
@@ -1315,8 +1349,8 @@ fn create_pipelines(
 
     let ui_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         pRootSignature: ManuallyDrop::new(Some(root_sig.clone())),
-        VS: blob_bytecode(&vs_ui),
-        PS: blob_bytecode(&ps_ui),
+        VS: bc_vs_ui,
+        PS: bc_ps_ui,
         BlendState: ui_blend,
         SampleMask: u32::MAX,
         RasterizerState: raster,
@@ -1336,8 +1370,8 @@ fn create_pipelines(
 
     let blit_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         pRootSignature: ManuallyDrop::new(Some(root_sig.clone())),
-        VS: blob_bytecode(&vs_quad),
-        PS: blob_bytecode(&ps_blit),
+        VS: bc_vs_quad,
+        PS: bc_ps_blit,
         BlendState: ui_blend,
         SampleMask: u32::MAX,
         RasterizerState: raster,
@@ -1355,8 +1389,8 @@ fn create_pipelines(
     checker_blend.RenderTarget[0] = opaque_blend;
     let checker_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         pRootSignature: ManuallyDrop::new(Some(root_sig.clone())),
-        VS: blob_bytecode(&vs_quad),
-        PS: blob_bytecode(&ps_checker),
+        VS: bc_vs_quad,
+        PS: bc_ps_checker,
         BlendState: checker_blend,
         SampleMask: u32::MAX,
         RasterizerState: raster,

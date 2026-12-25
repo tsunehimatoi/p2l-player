@@ -30,73 +30,139 @@ struct EguiTex {
     cpu_rgba: Vec<u8>,
 }
 
-const SHADERS_MSL: &str = r#"
-#include <metal_stdlib>
-using namespace metal;
+const SHADERS_MSL: &str = include_str!("shaders.metal");
 
-struct UiVertex {
-    float2 pos [[attribute(0)]];
-    float2 uv  [[attribute(1)]];
-    uchar4 col [[attribute(2)]];
-};
-
-struct UiOut {
-    float4 pos [[position]];
-    float2 uv;
-    float4 col;
-};
-
-vertex UiOut vs_ui(UiVertex in [[stage_in]], constant float4 &u_params [[buffer(1)]]) {
-    UiOut out;
-    out.pos = float4(
-        2.0 * in.pos.x / max(u_params.x, 1.0) - 1.0,
-        1.0 - 2.0 * in.pos.y / max(u_params.y, 1.0),
-        0.0,
-        1.0
-    );
-    out.uv = in.uv;
-    out.col = float4(in.col) / 255.0;
-    return out;
+#[cfg(p2l_player_precompiled_metal_shaders)]
+fn load_precompiled_library(
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> Option<Retained<ProtocolObject<dyn MTLLibrary>>> {
+    extern "C" {
+        fn dispatch_data_create(
+            buffer: *const c_void,
+            size: usize,
+            queue: *mut c_void,
+            destructor: *const c_void,
+        ) -> *mut c_void;
+        fn dispatch_release(object: *mut c_void);
+    }
+    const METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
+    unsafe {
+        let data = dispatch_data_create(
+            METALLIB.as_ptr() as *const c_void,
+            METALLIB.len(),
+            ptr::null_mut(),
+            ptr::null(),
+        );
+        if data.is_null() {
+            return None;
+        }
+        let mut err: *mut objc2_foundation::NSError = ptr::null_mut();
+        let lib: Option<Retained<ProtocolObject<dyn MTLLibrary>>> =
+            objc2::msg_send![device, newLibraryWithData: data, error: &mut err];
+        dispatch_release(data);
+        lib
+    }
 }
 
-fragment float4 ps_ui(UiOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler samp [[sampler(0)]]) {
-    float4 c = saturate(tex.sample(samp, in.uv) * in.col);
-    c.rgb = min(c.rgb, c.a);
-    return c;
+/// Window-independent Metal device, precompiled shaders/PSOs, and `p2l_gpu` context created on a
+/// background thread at process start while `EventLoop::build()` and `create_window()` run.
+pub struct MetalCore {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    pso_ui: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    pso_blit: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    pso_checker: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
+    p2l_gpu: *mut GpuDevice,
+    p2l_target: *mut GpuRenderTarget,
+    adapter_label: String,
 }
 
-struct QuadOut {
-    float4 pos [[position]];
-    float2 uv;
-};
+// Safety: `MetalCore` is constructed exclusively on one worker thread and moved once to the main
+// thread before attaching a `CAMetalLayer` and rendering.
+unsafe impl Send for MetalCore {}
 
-vertex QuadOut vs_quad(uint vid [[vertex_id]]) {
-    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? -3.0 : 1.0);
-    float2 uv = float2((vid == 1) ? 2.0 : 0.0, (vid == 2) ? 2.0 : 0.0);
-    QuadOut out;
-    out.pos = float4(p, 0.0, 1.0);
-    out.uv = uv;
-    return out;
-}
+impl MetalCore {
+    pub fn new() -> Result<Self, String> {
+        let t_dev = std::time::Instant::now();
+        let device = MTLCreateSystemDefaultDevice().ok_or_else(|| "No Metal GPU device available".to_string())?;
+        let queue = device
+            .newCommandQueue()
+            .ok_or_else(|| "Failed to create Metal command queue".to_string())?;
+        crate::prof::span_ms("metal:create_device", t_dev);
 
-fragment float4 ps_blit(QuadOut in [[stage_in]], constant float4 &u_params [[buffer(0)]], texture2d<float> tex [[texture(0)]], sampler samp [[sampler(0)]]) {
-    float4 c = saturate(tex.sample(samp, in.uv * u_params.xy));
-    c.a = max(c.a, max(c.r, max(c.g, c.b)));
-    return c;
-}
+        let t_pipe = std::time::Instant::now();
+        #[cfg(p2l_player_precompiled_metal_shaders)]
+        let library = match load_precompiled_library(&device) {
+            Some(lib) => lib,
+            None => {
+                let src = NSString::from_str(SHADERS_MSL);
+                device
+                    .newLibraryWithSource_options_error(&src, None)
+                    .map_err(|e| format!("Metal shader compile failed: {e:?}"))?
+            }
+        };
+        #[cfg(not(p2l_player_precompiled_metal_shaders))]
+        let library = {
+            let src = NSString::from_str(SHADERS_MSL);
+            device
+                .newLibraryWithSource_options_error(&src, None)
+                .map_err(|e| format!("Metal shader compile failed: {e:?}"))?
+        };
+        let (pso_ui, pso_blit, pso_checker) = create_pipelines(&device, &library)?;
+        crate::prof::span_ms("metal:host_pipelines", t_pipe);
 
-fragment float4 ps_checker(QuadOut in [[stage_in]], constant float4 &u_params [[buffer(0)]]) {
-    float2 cell = floor(in.pos.xy / max(u_params.z, 4.0));
-    float parity = fmod(cell.x + cell.y, 2.0);
-    float3 dark_a = float3(0.1882, 0.1961, 0.2118);
-    float3 dark_b = float3(0.2275, 0.2392, 0.2588);
-    float3 light_a = float3(0.8706, 0.8824, 0.9020);
-    float3 light_b = float3(0.9255, 0.9333, 0.9451);
-    float3 a = (u_params.w > 0.5) ? dark_a : light_a;
-    float3 b = (u_params.w > 0.5) ? dark_b : light_b;
-    return float4(mix(a, b, parity), 1.0);
+        let samp_desc = MTLSamplerDescriptor::new();
+        samp_desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
+        samp_desc.setMagFilter(MTLSamplerMinMagFilter::Linear);
+        samp_desc.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        samp_desc.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        let sampler = device
+            .newSamplerStateWithDescriptor(&samp_desc)
+            .ok_or_else(|| "Failed to create Metal sampler".to_string())?;
+
+        // Hook `p2l_gpu` directly onto our exact same MTLDevice + MTLCommandQueue (zero copy!).
+        let t_p2l = std::time::Instant::now();
+        let dev_ptr = Retained::as_ptr(&device) as u64;
+        let queue_ptr = Retained::as_ptr(&queue) as u64;
+        let mut err_buf = vec![0u8; 256];
+        let p2l_gpu = unsafe {
+            ffi::p2l_gpu_create_metal(dev_ptr, queue_ptr, err_buf.as_mut_ptr() as *mut c_char, err_buf.len())
+        };
+        crate::prof::span_ms("metal:p2l_gpu_create_metal", t_p2l);
+        if p2l_gpu.is_null() {
+            let end = err_buf.iter().position(|&b| b == 0).unwrap_or(err_buf.len());
+            return Err(format!("p2l_gpu_create_metal failed: {}", String::from_utf8_lossy(&err_buf[..end])));
+        }
+        let p2l_target = unsafe { ffi::p2l_gpu_target_create(p2l_gpu) };
+        if p2l_target.is_null() {
+            unsafe { ffi::p2l_gpu_destroy(p2l_gpu) };
+            return Err("p2l_gpu_target_create failed".to_string());
+        }
+
+        let gpu_label = unsafe {
+            let p = ffi::p2l_gpu_adapter_name(p2l_gpu);
+            if p.is_null() {
+                "Apple GPU".to_string()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        crate::prof::mark("metal:core_ready");
+
+        Ok(Self {
+            device,
+            queue,
+            pso_ui,
+            pso_blit,
+            pso_checker,
+            sampler,
+            p2l_gpu,
+            p2l_target,
+            adapter_label: format!("Metal · {gpu_label}"),
+        })
+    }
 }
-"#;
 
 pub struct MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -118,14 +184,10 @@ pub struct MetalRenderer {
 }
 
 impl MetalRenderer {
-    pub fn new(window: &Window, width: u32, height: u32) -> Result<Self, String> {
-        let device = MTLCreateSystemDefaultDevice().ok_or_else(|| "No Metal GPU device available".to_string())?;
-        let queue = device
-            .newCommandQueue()
-            .ok_or_else(|| "Failed to create Metal command queue".to_string())?;
-
+    pub fn from_core(core: MetalCore, window: &Window, width: u32, height: u32) -> Result<Self, String> {
+        let t_layer = std::time::Instant::now();
         let layer = CAMetalLayer::new();
-        layer.setDevice(Some(&device));
+        layer.setDevice(Some(&core.device));
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         layer.setOpaque(false);
         layer.setFramebufferOnly(true);
@@ -147,65 +209,23 @@ impl MetalRenderer {
                 ns_win.setBackgroundColor(Some(&NSColor::clearColor()));
             }
         }
-
-        // Compile MSL shaders once.
-        let src = NSString::from_str(SHADERS_MSL);
-        let library = device
-            .newLibraryWithSource_options_error(&src, None)
-            .map_err(|e| format!("Metal shader compile failed: {e:?}"))?;
-
-        let (pso_ui, pso_blit, pso_checker) = create_pipelines(&device, &library)?;
-
-        let samp_desc = MTLSamplerDescriptor::new();
-        samp_desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
-        samp_desc.setMagFilter(MTLSamplerMinMagFilter::Linear);
-        samp_desc.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
-        samp_desc.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
-        let sampler = device
-            .newSamplerStateWithDescriptor(&samp_desc)
-            .ok_or_else(|| "Failed to create Metal sampler".to_string())?;
-
-        // Hook `p2l_gpu` directly onto our exact same MTLDevice + MTLCommandQueue (zero copy!).
-        let dev_ptr = Retained::as_ptr(&device) as u64;
-        let queue_ptr = Retained::as_ptr(&queue) as u64;
-        let mut err_buf = vec![0u8; 256];
-        let p2l_gpu = unsafe {
-            ffi::p2l_gpu_create_metal(dev_ptr, queue_ptr, err_buf.as_mut_ptr() as *mut c_char, err_buf.len())
-        };
-        if p2l_gpu.is_null() {
-            let end = err_buf.iter().position(|&b| b == 0).unwrap_or(err_buf.len());
-            return Err(format!("p2l_gpu_create_metal failed: {}", String::from_utf8_lossy(&err_buf[..end])));
-        }
-        let p2l_target = unsafe { ffi::p2l_gpu_target_create(p2l_gpu) };
-        if p2l_target.is_null() {
-            unsafe { ffi::p2l_gpu_destroy(p2l_gpu) };
-            return Err("p2l_gpu_target_create failed".to_string());
-        }
-
-        let gpu_label = unsafe {
-            let p = ffi::p2l_gpu_adapter_name(p2l_gpu);
-            if p.is_null() {
-                "Apple GPU".to_string()
-            } else {
-                CStr::from_ptr(p).to_string_lossy().into_owned()
-            }
-        };
+        crate::prof::span_ms("metal:layer_attach", t_layer);
 
         Ok(Self {
-            device,
-            queue,
+            device: core.device,
+            queue: core.queue,
             layer,
-            pso_ui,
-            pso_blit,
-            pso_checker,
-            sampler,
-            p2l_gpu,
-            p2l_target,
+            pso_ui: core.pso_ui,
+            pso_blit: core.pso_blit,
+            pso_checker: core.pso_checker,
+            sampler: core.sampler,
+            p2l_gpu: core.p2l_gpu,
+            p2l_target: core.p2l_target,
             p2l_pages: Vec::new(),
             egui_textures: HashMap::new(),
             width: w,
             height: h,
-            adapter_label: format!("Metal · {gpu_label}"),
+            adapter_label: core.adapter_label,
         })
     }
 
@@ -235,10 +255,10 @@ impl MetalRenderer {
                 Some(p) if p.width > 0 && p.height > 0 => unsafe {
                     ffi::p2l_gpu_upload_texture(
                         self.p2l_gpu,
-                        p.rgba_straight.as_ptr(),
+                        p.bgra_premul.as_ptr(),
                         p.width,
                         p.height,
-                        p2l_runtime::gpu::PIXEL_RGBA8_STRAIGHT,
+                        p2l_runtime::gpu::PIXEL_BGRA8_PREMUL,
                         true,
                         p2l_runtime::gpu::FILTER_TRILINEAR,
                     )

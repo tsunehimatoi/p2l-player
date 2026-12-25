@@ -67,6 +67,7 @@ pub struct GlRenderer {
     width: u32,
     height: u32,
     adapter_label: String,
+    first_present_done: bool,
 }
 
 impl GlRenderer {
@@ -88,11 +89,13 @@ impl GlRenderer {
             .with_alpha_size(8)
             .with_transparency(true)
             .build();
+        // Prefer the lowest-MSAA transparent config since GlRenderer only composites a fullscreen
+        // quad + egui UI (avoiding costly 8x/16x MSAA swapchain creation and resolves).
         let config = unsafe {
             display
                 .find_configs(template)
                 .map_err(|e| format!("find_configs failed: {e}"))?
-                .reduce(|acc, c| if c.num_samples() > acc.num_samples() { c } else { acc })
+                .reduce(|acc, c| if c.num_samples() < acc.num_samples() { c } else { acc })
                 .ok_or_else(|| "No transparent OpenGL config found".to_string())?
         };
 
@@ -118,7 +121,8 @@ impl GlRenderer {
         let context = not_current
             .make_current(&surface)
             .map_err(|e| format!("make_current failed: {e}"))?;
-        let _ = surface.set_swap_interval(&context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()));
+        // Present the first frame immediately without VSync stall; switch to VSync after frame 1.
+        let _ = surface.set_swap_interval(&context, SwapInterval::DontWait);
 
         let gl = Arc::new(unsafe {
             glow::Context::from_loader_function(|sym| {
@@ -164,6 +168,7 @@ impl GlRenderer {
             width: w,
             height: h,
             adapter_label: format!("OpenGL · {renderer_str}"),
+            first_present_done: false,
         })
     }
 
@@ -196,10 +201,10 @@ impl GlRenderer {
                 Some(p) if p.width > 0 && p.height > 0 => unsafe {
                     ffi::p2l_gpu_upload_texture(
                         self.p2l_gpu,
-                        p.rgba_straight.as_ptr(),
+                        p.bgra_premul.as_ptr(),
                         p.width,
                         p.height,
-                        p2l_runtime::gpu::PIXEL_RGBA8_STRAIGHT,
+                        p2l_runtime::gpu::PIXEL_BGRA8_PREMUL,
                         false,
                         p2l_runtime::gpu::FILTER_BILINEAR,
                     )
@@ -324,6 +329,12 @@ impl GlRenderer {
         self.surface
             .swap_buffers(&self.context)
             .map_err(|e| format!("swap_buffers failed: {e}"))?;
+        if !self.first_present_done {
+            self.first_present_done = true;
+            let _ = self
+                .surface
+                .set_swap_interval(&self.context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()));
+        }
         Ok(())
     }
 }

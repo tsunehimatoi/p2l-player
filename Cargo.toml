@@ -64,6 +64,19 @@ egui_glow = { version = "0.31", default-features = false }
 [profile.release]
 lto = "fat"
 codegen-units = 1
-opt-level = "z"
+opt-level = 3
 strip = true
 panic = "abort"
+
+# Keep cold UI/platform glue compact while enabling full auto-vectorization for hot image & rig paths.
+[profile.release.package."*"]
+opt-level = "z"
+
+[profile.release.package.p2l-runtime]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.ruzstd]
+opt-level = 3

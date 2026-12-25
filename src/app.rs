@@ -1,9 +1,9 @@
-use crate::gfx::{RenderFrameParams, Renderer};
+use crate::gfx::{PreinitGpu, RenderFrameParams, Renderer};
 use crate::i18n;
-use crate::player::{LoadedRig, PlayerState};
+use crate::player::{self, LoadedRig, PlayerState};
 use crate::ui;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -20,18 +20,66 @@ pub struct LaunchConfig {
 }
 
 pub enum AppEvent {
+    CubismReady(u32),
     RigLoaded(PathBuf, Result<LoadedRig, String>),
     CjkFontLoaded(Vec<u8>),
 }
 
+#[derive(Default)]
+struct EarlyStartupSlot {
+    cubism_ver: Option<u32>,
+    finished_rig: Option<(PathBuf, Result<LoadedRig, String>)>,
+    proxy: Option<EventLoopProxy<AppEvent>>,
+}
+
+pub struct EarlyStartupHandle {
+    slot: Arc<Mutex<EarlyStartupSlot>>,
+}
+
+/// Spawns Cubism Core discovery and (if given) initial model loading immediately at process start,
+/// overlapping disk I/O + PNG decoding with `EventLoop::build()`, window creation, and D3D12 init.
+pub fn start_early_startup(initial_model: Option<PathBuf>) -> EarlyStartupHandle {
+    let slot = Arc::new(Mutex::new(EarlyStartupSlot::default()));
+    let worker_slot = slot.clone();
+    std::thread::spawn(move || {
+        let t_cubism = Instant::now();
+        let ver = player::init_cubism_core_auto();
+        crate::prof::span_ms("early:init_cubism_core", t_cubism);
+
+        {
+            let mut guard = worker_slot.lock().unwrap();
+            if let Some(proxy) = guard.proxy.as_ref() {
+                let _ = proxy.send_event(AppEvent::CubismReady(ver));
+            } else {
+                guard.cubism_ver = Some(ver);
+            }
+        }
+
+        if let Some(path) = initial_model {
+            let res = LoadedRig::load_from_path(&path);
+            let mut guard = worker_slot.lock().unwrap();
+            if let Some(proxy) = guard.proxy.as_ref() {
+                let _ = proxy.send_event(AppEvent::RigLoaded(path, res));
+            } else {
+                guard.finished_rig = Some((path, res));
+            }
+        }
+    });
+    EarlyStartupHandle { slot }
+}
+
 pub struct PlayerApp {
-    config: LaunchConfig,
+    early: Option<EarlyStartupHandle>,
+    preinit_gpu: Option<PreinitGpu>,
     proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     egui_ctx: egui::Context,
     egui_winit: Option<egui_winit::State>,
     state: PlayerState,
+    pending_cjk_font: Option<Vec<u8>>,
+    prewarm_egui_delta: Option<egui::TexturesDelta>,
+    first_frame_presented: bool,
 
     last_frame: Instant,
     last_click_time: Instant,
@@ -44,9 +92,14 @@ pub struct PlayerApp {
 }
 
 impl PlayerApp {
-    pub fn new(config: LaunchConfig, proxy: EventLoopProxy<AppEvent>) -> Self {
+    pub fn new(
+        config: LaunchConfig,
+        proxy: EventLoopProxy<AppEvent>,
+        early: EarlyStartupHandle,
+        preinit_gpu: PreinitGpu,
+    ) -> Self {
         let mut state = PlayerState::default();
-        let _ = state.init_cubism_core(None);
+        state.loading_path = config.initial_model;
         if config.start_topmost {
             state.always_on_top = true;
         }
@@ -66,13 +119,17 @@ impl PlayerApp {
         });
 
         Self {
-            config,
+            early: Some(early),
+            preinit_gpu: Some(preinit_gpu),
             proxy,
             window: None,
             renderer: None,
             egui_ctx,
             egui_winit: None,
             state,
+            pending_cjk_font: None,
+            prewarm_egui_delta: None,
+            first_frame_presented: false,
             last_frame: Instant::now(),
             last_click_time: Instant::now() - Duration::from_secs(5),
             cursor_phys: None,
@@ -84,12 +141,64 @@ impl PlayerApp {
         }
     }
 
+    fn handle_rig_loaded(&mut self, path: PathBuf, result: Result<LoadedRig, String>) {
+        match result {
+            Ok(mut rig) => {
+                let t_up = Instant::now();
+                if let Some(renderer) = self.renderer.as_mut() {
+                    let pages = std::mem::take(&mut rig.pending_pages);
+                    renderer.upload_rig_pages(&pages);
+                }
+                crate::prof::span_ms("rig_loaded:upload_rig_pages", t_up);
+                if let Some(window) = self.window.as_ref() {
+                    window.set_title(&format!("p2l-player — {}", rig.meta.display_name));
+                }
+                self.state.install_rig(rig);
+                self.needs_redraw = true;
+                if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
+                }
+            }
+            Err(err) => {
+                let s = i18n::tr(self.state.language);
+                self.state.loading_path = None;
+                self.state.status_message = Some(format!(
+                    "{} {}: {err}",
+                    s.load_failed_prefix,
+                    path.file_name()
+                        .map(|x| x.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ));
+                self.needs_redraw = true;
+                if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn attach_early_startup(&mut self) {
+        let Some(early) = self.early.take() else { return };
+        let (cubism_ver, finished_rig) = {
+            let mut guard = early.slot.lock().unwrap();
+            guard.proxy = Some(self.proxy.clone());
+            (guard.cubism_ver.take(), guard.finished_rig.take())
+        };
+        if let Some(ver) = cubism_ver {
+            self.state.cubism_core_version = ver;
+        }
+        if let Some((path, res)) = finished_rig {
+            self.handle_rig_loaded(path, res);
+        }
+    }
+
     fn spawn_load_model(&mut self, path: PathBuf) {
         self.state.loading_path = Some(path.clone());
         self.state.status_message = None;
         self.needs_redraw = true;
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
+            let _ = player::init_cubism_core_auto();
             let res = LoadedRig::load_from_path(&path);
             let _ = proxy.send_event(AppEvent::RigLoaded(path, res));
         });
@@ -170,16 +279,24 @@ impl PlayerApp {
             return;
         }
 
+        let t_egui = Instant::now();
         let raw_input = egui_winit.take_egui_input(&window);
         let mut actions = ui::UiActions::default();
-        let full_output = self.egui_ctx.run(raw_input, |ctx| {
+        let mut full_output = self.egui_ctx.run(raw_input, |ctx| {
             actions = ui::build_ui(ctx, &mut self.state);
         });
+        if let Some(mut prewarm) = self.prewarm_egui_delta.take() {
+            prewarm.append(full_output.textures_delta);
+            full_output.textures_delta = prewarm;
+        }
 
         egui_winit.handle_platform_output(&window, full_output.platform_output);
 
         let ppp = full_output.pixels_per_point;
         let primitives = self.egui_ctx.tessellate(full_output.shapes, ppp);
+        if !self.first_frame_presented {
+            crate::prof::span_ms("frame1:egui_run_tess", t_egui);
+        }
 
         let (cw, ch) = self.state.canvas_size();
         let margin = self.state.viewport_margin();
@@ -207,6 +324,25 @@ impl PlayerApp {
             };
             if let Err(err) = renderer.render(params) {
                 self.state.status_message = Some(format!("Render error: {err}"));
+            }
+            if crate::prof::enabled() {
+                static FIRST_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                static FIRST_RIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !FIRST_EMPTY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::prof::mark("frame:first_present");
+                    crate::prof::flush();
+                }
+                if self.state.rig.is_some() && !FIRST_RIG.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::prof::mark("frame:first_rig_present");
+                    crate::prof::flush();
+                }
+            }
+            self.first_frame_presented = true;
+            if self.state.loading_path.is_none() {
+                if let Some(bytes) = self.pending_cjk_font.take() {
+                    ui::theme::attach_cjk_font(&self.egui_ctx, bytes);
+                    self.needs_redraw = true;
+                }
             }
         }
 
@@ -298,6 +434,7 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
             attrs = attrs.with_transparent(true);
         }
 
+        let t_win = Instant::now();
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -306,12 +443,31 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
                 return;
             }
         };
+        crate::prof::span_ms("resumed:create_window", t_win);
 
         sync_native_titlebar_theme(&window, self.state.dark_theme);
 
+        // Pre-warm egui's embedded font atlas & egui_winit state while `PreinitGpu` is still
+        // finishing D3D12 device initialization on its background thread (free dead-time overlap!).
+        let t_pw = Instant::now();
+        let mut egui_winit = egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+        let warm_input = egui_winit.take_egui_input(&window);
+        let warm_out = self.egui_ctx.run(warm_input, |_| {});
+        self.prewarm_egui_delta = Some(warm_out.textures_delta);
+        crate::prof::span_ms("resumed:egui_prewarm", t_pw);
+
         let size = window.inner_size();
-        match Renderer::new(&window, size.width, size.height) {
+        let t_ren = Instant::now();
+        match Renderer::new(&window, size.width, size.height, self.preinit_gpu.take()) {
             Ok(r) => {
+                crate::prof::span_ms("resumed:renderer_new", t_ren);
                 self.state.backend_label = r.backend_name();
                 self.renderer = Some(r);
             }
@@ -322,63 +478,36 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
             }
         }
 
-        let egui_winit = egui_winit::State::new(
-            self.egui_ctx.clone(),
-            egui::ViewportId::ROOT,
-            &window,
-            Some(window.scale_factor() as f32),
-            None,
-            None,
-        );
         self.egui_winit = Some(egui_winit);
         self.window = Some(window.clone());
 
-        if let Some(path) = self.config.initial_model.take() {
-            self.spawn_load_model(path);
-        }
-        window.request_redraw();
+        self.attach_early_startup();
+        // Render and present the first frame synchronously inside `resumed()` instead of waiting
+        // ~12 ms for a deferred Win32 `WM_PAINT` / `RedrawRequested` round-trip.
+        self.render_frame(event_loop);
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
-            AppEvent::CjkFontLoaded(bytes) => {
-                ui::theme::attach_cjk_font(&self.egui_ctx, bytes);
-                self.needs_redraw = true;
-                if let Some(w) = self.window.as_ref() {
-                    w.request_redraw();
+            AppEvent::CubismReady(ver) => {
+                if ver != 0 {
+                    self.state.cubism_core_version = ver;
                 }
             }
-            AppEvent::RigLoaded(path, result) => match result {
-                Ok(mut rig) => {
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        let pages = std::mem::take(&mut rig.pending_pages);
-                        renderer.upload_rig_pages(&pages);
-                    }
-                    if let Some(window) = self.window.as_ref() {
-                        window.set_title(&format!("p2l-player — {}", rig.meta.display_name));
-                    }
-                    self.state.install_rig(rig);
+            AppEvent::CjkFontLoaded(bytes) => {
+                if !self.first_frame_presented || self.state.loading_path.is_some() {
+                    self.pending_cjk_font = Some(bytes);
+                } else {
+                    ui::theme::attach_cjk_font(&self.egui_ctx, bytes);
                     self.needs_redraw = true;
                     if let Some(w) = self.window.as_ref() {
                         w.request_redraw();
                     }
                 }
-                Err(err) => {
-                    let s = i18n::tr(self.state.language);
-                    self.state.loading_path = None;
-                    self.state.status_message = Some(format!(
-                        "{} {}: {err}",
-                        s.load_failed_prefix,
-                        path.file_name()
-                            .map(|x| x.to_string_lossy().into_owned())
-                            .unwrap_or_default()
-                    ));
-                    self.needs_redraw = true;
-                    if let Some(w) = self.window.as_ref() {
-                        w.request_redraw();
-                    }
-                }
-            },
+            }
+            AppEvent::RigLoaded(path, result) => {
+                self.handle_rig_loaded(path, result);
+            }
         }
     }
 
