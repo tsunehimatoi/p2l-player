@@ -44,6 +44,45 @@ pub struct ParamMeta {
     pub snaps: Vec<f32>,
 }
 
+impl ParamMeta {
+    /// Returns sorted, deduplicated key-point values on `[min, max]` for track dots & right-click snapping.
+    pub fn key_points(&self) -> Vec<f32> {
+        let eps = ((self.max - self.min).abs() * 1e-4).max(1e-4);
+        let mut pts: Vec<f32> = if !self.snaps.is_empty() {
+            self.snaps
+                .iter()
+                .copied()
+                .filter(|&v| v.is_finite() && v >= self.min - eps && v <= self.max + eps)
+                .map(|v| v.clamp(self.min, self.max))
+                .collect()
+        } else {
+            vec![self.min, self.default.clamp(self.min, self.max), self.max]
+        };
+        let def = self.default.clamp(self.min, self.max);
+        if !pts.iter().any(|&v| (v - def).abs() <= eps) {
+            pts.push(def);
+        }
+        pts.sort_by(|a, b| a.total_cmp(b));
+        let mut deduped: Vec<f32> = Vec::with_capacity(pts.len());
+        for v in pts {
+            if deduped.last().map_or(true, |&prev| (v - prev).abs() > eps) {
+                deduped.push(v);
+            }
+        }
+        deduped
+    }
+}
+
+/// Formats parameter values identically to PSD2Live's `formatParamValue`.
+pub fn format_param_value(value: f32) -> String {
+    let clean = if value.abs() < 0.004 { 0.0 } else { value };
+    if clean.abs() >= 10.0 {
+        format!("{clean:.1}")
+    } else {
+        format!("{clean:.2}")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GuiNode {
     pub name: String,
@@ -319,6 +358,8 @@ pub struct PlayerState {
     pub drawer_open: bool,
     pub drawer_tab: DrawerTab,
     pub param_search: String,
+    /// Per-parameter flag indicating the user manually adjusted it (overrides playing motion/behaviors).
+    pub param_overrides: Vec<bool>,
     pub status_message: Option<String>,
     pub loading_path: Option<PathBuf>,
     pub cubism_core_version: u32,
@@ -351,6 +392,7 @@ impl Default for PlayerState {
             drawer_open: false,
             drawer_tab: DrawerTab::Parameters,
             param_search: String::new(),
+            param_overrides: Vec::new(),
             status_message: None,
             loading_path: None,
             cubism_core_version: 0,
@@ -391,6 +433,7 @@ impl PlayerState {
         self.camera.reset();
         self.active_clip = -1;
         self.active_expression = -1;
+        self.param_overrides = vec![false; rig.meta.params.len()];
         self.status_message = None;
         self.loading_path = None;
 
@@ -477,10 +520,40 @@ impl PlayerState {
         }
     }
 
+    /// Applies a user-driven parameter change that overrides active clips, expressions, and behaviors
+    /// while still feeding into downstream physics.
     pub fn set_parameter(&mut self, index: u32, value: f32) {
         if let Some(rig) = self.rig.as_mut() {
-            unsafe { ffi::p2l_set_parameter(rig.raw_mut(), index, value) };
+            unsafe {
+                ffi::p2l_set_parameter(rig.raw_mut(), index, value);
+                ffi::p2l_set_parameter_override(rig.raw_mut(), index, value, 1.0);
+            }
+            if let Some(slot) = self.param_overrides.get_mut(index as usize) {
+                *slot = true;
+            }
         }
+    }
+
+    /// Resets a single parameter to its default and releases its manual override so active clips
+    /// and behaviors resume driving it.
+    pub fn release_parameter(&mut self, index: u32) {
+        let Some(rig) = self.rig.as_mut() else { return };
+        let default_val = rig
+            .meta
+            .params
+            .get(index as usize)
+            .map_or(0.0, |p| p.default);
+        unsafe {
+            ffi::p2l_set_parameter(rig.raw_mut(), index, default_val);
+            ffi::p2l_set_parameter_override(rig.raw_mut(), index, default_val, 0.0);
+        }
+        if let Some(slot) = self.param_overrides.get_mut(index as usize) {
+            *slot = false;
+        }
+    }
+
+    pub fn is_parameter_overridden(&self, index: u32) -> bool {
+        self.param_overrides.get(index as usize).copied().unwrap_or(false)
     }
 
     pub fn reset_all_parameters(&mut self) {
@@ -493,6 +566,7 @@ impl PlayerState {
             ffi::p2l_clear_parameter_overrides(rig.raw_mut());
             ffi::p2l_physics_stabilize(rig.raw_mut());
         }
+        self.param_overrides.fill(false);
     }
 
     pub fn parameter_value(&self, index: u32) -> f32 {
@@ -558,10 +632,11 @@ impl PlayerState {
     }
 
     fn update_stages_mask(&self) -> u32 {
-        let mut stages = ffi::STAGE_EXPRESSIONS | ffi::STAGE_BEHAVIORS | ffi::STAGE_POSES | ffi::STAGE_GRAPH;
-        if self.playing {
-            stages |= ffi::STAGE_CLIPS;
-        }
+        let mut stages = ffi::STAGE_CLIPS
+            | ffi::STAGE_EXPRESSIONS
+            | ffi::STAGE_BEHAVIORS
+            | ffi::STAGE_POSES
+            | ffi::STAGE_GRAPH;
         if self.physics_enabled {
             stages |= ffi::STAGE_PHYSICS | ffi::STAGE_SIM;
         }
@@ -577,7 +652,13 @@ impl PlayerState {
         }
 
         let stages = self.update_stages_mask();
-        let clamped_dt = dt.clamp(0.0, 0.1) * self.playback_speed.clamp(0.05, 4.0);
+        // When paused, step with dt = 0.0 while keeping STAGE_CLIPS so the paused frame stays frozen
+        // and user parameter overrides still apply immediately on top of it.
+        let clamped_dt = if self.playing {
+            dt.clamp(0.0, 0.1) * self.playback_speed.clamp(0.05, 4.0)
+        } else {
+            0.0
+        };
         let Some(rig) = self.rig.as_mut() else {
             return FrameTelemetry {
                 settled: true,
@@ -825,5 +906,22 @@ mod tests {
         let (cx1, cy1) = cam.screen_to_canvas(sx, sy, cw, ch, vw, vh, m);
         assert!((cx0 - cx1).abs() < 1e-3, "cx drift: {cx0} vs {cx1}");
         assert!((cy0 - cy1).abs() < 1e-3, "cy drift: {cy0} vs {cy1}");
+    }
+
+    #[test]
+    fn param_key_points_and_formatting_match_editor() {
+        let pm = ParamMeta {
+            index: 0,
+            id: "ParamAngleX".into(),
+            name: "Angle X".into(),
+            min: -30.0,
+            max: 30.0,
+            default: 0.0,
+            snaps: vec![30.0, -30.0, 0.0, 0.0],
+        };
+        assert_eq!(pm.key_points(), vec![-30.0, 0.0, 30.0]);
+        assert_eq!(format_param_value(-30.0), "-30.0");
+        assert_eq!(format_param_value(0.001), "0.00");
+        assert_eq!(format_param_value(1.25), "1.25");
     }
 }

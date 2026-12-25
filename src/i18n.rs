@@ -115,6 +115,8 @@ pub struct Strings {
     pub search_params: &'static str,
     pub reset_all_tip: &'static str,
     pub double_click_reset_tip: &'static str,
+    pub right_click_key_tip: &'static str,
+    pub release_override: &'static str,
     pub group_default: &'static str,
 
     pub expressions: &'static str,
@@ -204,8 +206,10 @@ const ZH_CN: Strings = Strings {
 
     no_model: "尚未加载模型。",
     search_params: "筛选参数...",
-    reset_all_tip: "全部参数重置为默认值",
-    double_click_reset_tip: "双击重置为默认值",
+    reset_all_tip: "全部参数重置并交还动画",
+    double_click_reset_tip: "双击重置并交还动画",
+    right_click_key_tip: "右键吸附关键点",
+    release_override: "重置并交还动画",
     group_default: "分组",
 
     expressions: "表情",
@@ -286,8 +290,10 @@ const EN: Strings = Strings {
 
     no_model: "No model loaded.",
     search_params: "Filter parameters...",
-    reset_all_tip: "Reset all parameters to default",
-    double_click_reset_tip: "Double-click to reset",
+    reset_all_tip: "Reset all parameters & release overrides",
+    double_click_reset_tip: "Double-click to reset & release override",
+    right_click_key_tip: "Right-click to snap key point",
+    release_override: "Reset / Follow Animation",
     group_default: "Group",
 
     expressions: "Expressions",
@@ -368,8 +374,10 @@ const JA: Strings = Strings {
 
     no_model: "モデルが読み込まれていません。",
     search_params: "パラメータを検索...",
-    reset_all_tip: "すべて既定値に戻す",
+    reset_all_tip: "すべて既定値に戻し上書きを解除",
     double_click_reset_tip: "ダブルクリックで既定値に戻す",
+    right_click_key_tip: "右クリックでキー点を選択",
+    release_override: "リセット / アニメへ戻す",
     group_default: "グループ",
 
     expressions: "表情",
@@ -450,8 +458,10 @@ const KO: Strings = Strings {
 
     no_model: "불러온 모델이 없습니다.",
     search_params: "파라미터 검색...",
-    reset_all_tip: "모든 파라미터 기본값으로 초기화",
+    reset_all_tip: "모든 파라미터 초기화 및 덮어쓰기 해제",
     double_click_reset_tip: "더블 클릭하여 초기화",
+    right_click_key_tip: "우클릭으로 키 포인트 선택",
+    release_override: "초기화 / 애니메이션 복귀",
     group_default: "그룹",
 
     expressions: "표정",

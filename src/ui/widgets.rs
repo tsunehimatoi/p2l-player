@@ -361,12 +361,20 @@ pub fn gliding_segmented_tabs(
     clicked
 }
 
-/// Precision PSD2Live-style `CompactSlider`:
-/// - Recessed 3.5px track with default-origin bipolar fill
-/// - Keyform snap ticks + default notch
-/// - Live animated value marker when motion/physics drives the parameter
-/// - Smoothly expanding circular thumb with accent hover halo
-/// - `Shift`-drag for 5x fine control; double-click anywhere to reset to default
+/// Result returned by [`dcc_param_slider`] so callers can distinguish manual edits from reset/release.
+pub struct ParamSliderAction {
+    pub response: Response,
+    pub value_changed: bool,
+    pub reset_requested: bool,
+}
+
+/// Precision PSD2Live-style parameter track (`ParametersPanelView.kt` + `DirectTrackSkiaResources`):
+/// - Clean horizontal track with bipolar accent fill from `default_val`
+/// - Circular keyform dots along the track (`key_points`), expanding 1.35x with soft accent halo on hover
+/// - Left-click within 7px of a key dot snaps directly to it; drag adjusts continuously (`Shift` = 5x fine)
+/// - **Right-click** selects/snaps to the hovered key dot (10px radius) or nearest key dot on the track
+/// - Double-click resets to `default_val` and releases any manual animation override
+/// - Displays the live animated value when not overridden, or the user's pinned value when overridden
 #[allow(clippy::too_many_arguments)]
 pub fn dcc_param_slider(
     ui: &mut Ui,
@@ -374,112 +382,168 @@ pub fn dcc_param_slider(
     id: Id,
     value: &mut f32,
     live_value: f32,
+    overridden: bool,
     min: f32,
     max: f32,
     default_val: f32,
-    snaps: &[f32],
-) -> Response {
+    key_points: &[f32],
+) -> ParamSliderAction {
     let p = theme::palette(dark);
     let span = (max - min).max(1e-5);
+    let eps = (span * 0.005).max(1e-4);
     let width = ui.available_width().max(60.0);
-    let height = 18.0;
+    let height = 22.0;
 
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
-    resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    resp = resp.on_hover_cursor(CursorIcon::Crosshair);
 
-    let thumb_pad = 6.0;
-    let track_left = rect.left() + thumb_pad;
-    let track_right = (rect.right() - thumb_pad).max(track_left + 1.0);
+    let inset = 7.0;
+    let track_left = rect.left() + inset;
+    let track_right = (rect.right() - inset).max(track_left + 1.0);
     let track_w = track_right - track_left;
-    let cy = rect.center().y;
+    let cy = rect.center().y + 1.0;
 
     let val_to_x = |v: f32| -> f32 { track_left + ((v - min) / span).clamp(0.0, 1.0) * track_w };
+    let x_to_val = |x: f32| -> f32 { (min + ((x - track_left) / track_w).clamp(0.0, 1.0) * span).clamp(min, max) };
+
+    let hit_key = |x: f32, radius: f32| -> Option<f32> {
+        let mut best: Option<f32> = None;
+        let mut best_dist = radius;
+        for &kv in key_points {
+            let d = (val_to_x(kv) - x).abs();
+            if d <= best_dist {
+                best_dist = d;
+                best = Some(kv);
+            }
+        }
+        best
+    };
+
+    let mut value_changed = false;
+    let mut reset_requested = false;
 
     if resp.double_clicked() {
         *value = default_val.clamp(min, max);
-        resp.mark_changed();
-    } else if resp.dragged() || resp.clicked() {
+        reset_requested = true;
+    } else if resp.secondary_clicked() {
+        // Exact main-editor right-click key-point selection:
+        // prefer key dot within 12px, otherwise jump to the nearest key dot along the track.
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if let Some(kv) = hit_key(pos.x, 12.0).or_else(|| hit_key(pos.x, f32::INFINITY)) {
+                *value = kv;
+                value_changed = true;
+            }
+        }
+    } else if resp.drag_started_by(egui::PointerButton::Primary) {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            *value = hit_key(pos.x, 7.0).unwrap_or_else(|| x_to_val(pos.x));
+            value_changed = true;
+        }
+    } else if resp.dragged_by(egui::PointerButton::Primary) {
         if let Some(pos) = resp.interact_pointer_pos() {
             let fine = ui.input(|i| i.modifiers.shift);
-            if fine && resp.dragged() {
+            if fine {
                 let dx = ui.input(|i| i.pointer.delta().x);
                 let delta_v = (dx / track_w) * span * 0.2;
-                *value = (*value + delta_v).clamp(min, max);
+                let base = if overridden { *value } else { live_value };
+                *value = (base + delta_v).clamp(min, max);
             } else {
-                let t = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
-                *value = (min + t * span).clamp(min, max);
+                *value = x_to_val(pos.x);
             }
-            resp.mark_changed();
+            value_changed = true;
+        }
+    } else if resp.clicked_by(egui::PointerButton::Primary) {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            *value = hit_key(pos.x, 7.0).unwrap_or_else(|| x_to_val(pos.x));
+            value_changed = true;
         }
     }
+
+    if value_changed || reset_requested {
+        resp.mark_changed();
+    }
+
+    let hover_key = if resp.hovered() && !resp.dragged() {
+        resp.hover_pos().and_then(|pos| hit_key(pos.x, 10.0))
+    } else {
+        None
+    };
 
     if ui.is_rect_visible(rect) {
         let active = resp.hovered() || resp.dragged();
         let hover_t = ui.ctx().animate_bool_with_time(id.with("h"), active, MOTION_INSTANT);
         let drag_t = ui.ctx().animate_bool_with_time(id.with("d"), resp.dragged(), MOTION_INSTANT);
 
-        // Recessed track
-        let track_h = 3.5;
+        let shown_val = if overridden || value_changed {
+            *value
+        } else {
+            live_value
+        };
+
+        // Base track hairline (matches `DirectTrackSkiaResources`: crisp 2.5px recessed line)
+        let track_h = 2.5;
         let track_rect = Rect::from_min_max(
             Pos2::new(track_left, cy - track_h * 0.5),
             Pos2::new(track_right, cy + track_h * 0.5),
         );
-        ui.painter().rect_filled(track_rect, CornerRadius::same(2), p.input_bg);
-        ui.painter().rect_stroke(
-            track_rect,
-            CornerRadius::same(2),
-            Stroke::new(1.0_f32, with_alpha(p.border, 150)),
-            StrokeKind::Outside,
-        );
+        ui.painter()
+            .rect_filled(track_rect, CornerRadius::same(2), with_alpha(p.text_muted, 95));
 
-        // Snap ticks & default notch
-        let tick_col = with_alpha(p.text_muted, 130);
-        for &sv in snaps {
-            if sv >= min && sv <= max {
-                let sx = val_to_x(sv).round() + 0.5;
-                ui.painter().line_segment(
-                    [Pos2::new(sx, cy - 4.0), Pos2::new(sx, cy + 4.0)],
-                    Stroke::new(1.0_f32, tick_col),
-                );
-            }
-        }
-        let def_x = val_to_x(default_val).round() + 0.5;
-        ui.painter().line_segment(
-            [Pos2::new(def_x, cy - 5.0), Pos2::new(def_x, cy + 5.0)],
-            Stroke::new(1.0_f32, with_alpha(p.text_muted, 190)),
-        );
-
-        // Active fill bar (originates from default value for bipolar clarity!)
-        let cur_x = val_to_x(*value);
+        // Bipolar fill from default_val to shown_val
+        let def_x = val_to_x(default_val);
+        let cur_x = val_to_x(shown_val);
         let fill_x0 = cur_x.min(def_x);
         let fill_x1 = cur_x.max(def_x);
         if fill_x1 - fill_x0 > 0.5 {
-            let fill_col = lerp_color(p.accent, p.accent_hover, hover_t);
+            let base_fill = if overridden {
+                lerp_color(p.accent, p.accent_hover, hover_t)
+            } else {
+                with_alpha(p.accent, if dark { 175 } else { 190 })
+            };
             let fill_rect = Rect::from_min_max(
                 Pos2::new(fill_x0, cy - track_h * 0.5),
                 Pos2::new(fill_x1, cy + track_h * 0.5),
             );
             ui.painter()
-                .rect_filled(fill_rect, CornerRadius::same(2), fill_col);
+                .rect_filled(fill_rect, CornerRadius::same(2), base_fill);
         }
 
-        // Live animated parameter indicator (when motion/physics overrides base value)
-        if (live_value - *value).abs() > span * 0.008 {
-            let live_x = val_to_x(live_value);
-            ui.painter().rect_filled(
-                Rect::from_center_size(Pos2::new(live_x, cy), Vec2::new(2.5, 9.0)),
-                CornerRadius::same(1),
-                p.highlight,
-            );
+        // Circular keyform dots (exact `DirectTrackSkiaResources` aesthetic)
+        let key_r_base = 2.8;
+        let key_stroke_col = with_alpha(p.text_muted, 215);
+        for &kv in key_points {
+            let mx = val_to_x(kv);
+            let is_hovered = hover_key.is_some_and(|hk| (hk - kv).abs() <= eps);
+            let is_at_val = (shown_val - kv).abs() <= eps;
+            let r = if is_hovered { key_r_base * 1.35 } else { key_r_base };
+
+            if is_hovered {
+                ui.painter().circle_filled(
+                    Pos2::new(mx, cy),
+                    r * 1.85,
+                    with_alpha(p.accent, 58),
+                );
+            }
+
+            if is_at_val {
+                ui.painter().circle_filled(Pos2::new(mx, cy), r, p.accent);
+            } else {
+                ui.painter().circle_filled(Pos2::new(mx, cy), r, p.panel_bg);
+                ui.painter().circle_stroke(
+                    Pos2::new(mx, cy),
+                    r,
+                    Stroke::new(1.15_f32, if is_hovered { p.accent } else { key_stroke_col }),
+                );
+            }
         }
 
-        // Crisp circular thumb with soft hover/drag halo
+        // Crisp circular thumb at shown_val
         let thumb_center = Pos2::new(cur_x, cy);
-        let thumb_r = 4.2 + hover_t * 0.9 + drag_t * 0.5;
+        let thumb_r = 4.3 + hover_t * 0.7 + drag_t * 0.5;
         if hover_t > 0.01 {
             ui.painter().circle_filled(
                 thumb_center,
-                thumb_r + 3.0 * hover_t,
+                thumb_r + 2.8 * hover_t,
                 with_alpha(p.accent, (hover_t * 54.0) as u8),
             );
         }
@@ -489,12 +553,36 @@ pub fn dcc_param_slider(
             Color32::WHITE
         };
         ui.painter().circle_filled(thumb_center, thumb_r, thumb_fill);
-        let thumb_stroke = lerp_color(p.border_hover, p.accent, hover_t.max(drag_t));
+        let thumb_ring = if overridden {
+            lerp_color(p.accent, p.accent_hover, hover_t.max(drag_t))
+        } else {
+            lerp_color(p.highlight, p.accent, hover_t.max(drag_t))
+        };
         ui.painter()
-            .circle_stroke(thumb_center, thumb_r, Stroke::new(1.1_f32, thumb_stroke));
+            .circle_stroke(thumb_center, thumb_r, Stroke::new(1.3_f32, thumb_ring));
+
+        // Floating key-value callout badge when hovering a key dot
+        if let Some(hk) = hover_key {
+            let hx = val_to_x(hk);
+            let label = crate::player::format_param_value(hk);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label, FontId::monospace(9.5), p.selection_text);
+            let pad = Vec2::new(4.0, 1.0);
+            let badge_sz = galley.size() + pad * 2.0;
+            let bx = (hx - badge_sz.x * 0.5).clamp(rect.left(), (rect.right() - badge_sz.x).max(rect.left()));
+            let badge_rect = Rect::from_min_size(Pos2::new(bx, rect.top() - 2.0), badge_sz);
+            ui.painter()
+                .rect_filled(badge_rect, CornerRadius::same(3), p.selection);
+            ui.painter().galley(badge_rect.min + pad, galley, p.selection_text);
+        }
     }
 
-    resp
+    ParamSliderAction {
+        response: resp,
+        value_changed,
+        reset_requested,
+    }
 }
 
 /// Precision motion timeline scrubber with hover cursor preview and glowing playhead.

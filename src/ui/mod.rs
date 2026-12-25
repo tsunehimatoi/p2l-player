@@ -592,7 +592,9 @@ fn draw_param_row(ui: &mut egui::Ui, state: &mut PlayerState, pm: &crate::player
     let p = theme::palette(dark);
     let mut val = state.parameter_value(pm.index);
     let cur = state.parameter_current(pm.index);
-    let modified = (val - pm.default).abs() > ((pm.max - pm.min).abs() * 0.002).max(1e-4);
+    let overridden = state.is_parameter_overridden(pm.index);
+    let key_points = pm.key_points();
+    let shown_val = if overridden { val } else { cur };
 
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
@@ -604,38 +606,65 @@ fn draw_param_row(ui: &mut egui::Ui, state: &mut PlayerState, pm: &crate::player
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         ui.add(
-                            egui::Label::new(RichText::new(&pm.name).size(11.5).color(p.text_primary))
-                                .truncate()
-                                .sense(Sense::click()),
+                            egui::Label::new(
+                                RichText::new(&pm.name)
+                                    .size(11.5)
+                                    .color(if overridden { p.selection_text } else { p.text_primary }),
+                            )
+                            .truncate()
+                            .sense(Sense::click()),
                         )
                     },
                 )
                 .inner;
             if lbl.double_clicked() {
-                state.set_parameter(pm.index, pm.default);
+                state.release_parameter(pm.index);
                 val = pm.default;
             }
-            lbl.on_hover_text(format!("{} · {}", pm.id, s.double_click_reset_tip));
+            lbl.context_menu(|ui| {
+                for &kv in &key_points {
+                    let text = crate::player::format_param_value(kv);
+                    let at_pt = (shown_val - kv).abs() <= ((pm.max - pm.min).abs() * 0.005).max(1e-4);
+                    if ui.selectable_label(at_pt, text).clicked() {
+                        state.set_parameter(pm.index, kv);
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                if ui.button(s.release_override).clicked() {
+                    state.release_parameter(pm.index);
+                    ui.close_menu();
+                }
+            });
+            lbl.on_hover_text(format!(
+                "{}\n{} · {}",
+                pm.id, s.double_click_reset_tip, s.right_click_key_tip
+            ));
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                widgets::paint_value_pill(ui, p, &format!("{cur:.2}"), modified);
+                let formatted = crate::player::format_param_value(shown_val);
+                widgets::paint_value_pill(ui, p, &formatted, overridden);
             });
         });
 
-        let slider_resp = widgets::dcc_param_slider(
+        let slider_act = widgets::dcc_param_slider(
             ui,
             dark,
             Id::new(("param_slider", pm.index)),
             &mut val,
             cur,
+            overridden,
             pm.min,
             pm.max,
             pm.default,
-            &pm.snaps,
+            &key_points,
         );
-        if slider_resp.changed() {
+        if slider_act.reset_requested {
+            state.release_parameter(pm.index);
+        } else if slider_act.value_changed {
             state.set_parameter(pm.index, val);
         }
+        let _ = slider_act.response;
     });
     ui.add_space(4.0);
 }
@@ -775,19 +804,19 @@ fn draw_options_tab(ui: &mut egui::Ui, state: &mut PlayerState, actions: &mut Ui
                 });
                 let mut op = state.model_opacity;
                 let live_op = op;
-                if widgets::dcc_param_slider(
+                let op_act = widgets::dcc_param_slider(
                     ui,
                     dark,
                     Id::new("opt_opacity_slider"),
                     &mut op,
                     live_op,
+                    true,
                     0.1,
                     1.0,
                     1.0,
-                    &[0.5, 1.0],
-                )
-                .changed()
-                {
+                    &[0.1, 0.5, 1.0],
+                );
+                if op_act.reset_requested || op_act.value_changed {
                     state.model_opacity = op;
                     state.apply_opacity();
                 }
