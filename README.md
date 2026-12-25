@@ -8,7 +8,8 @@ Lightweight, fast-startup cross-platform player for `.p2lrt` rigs and Cubism (`.
 - **Parameters & Expressions**: Grouped parameter sliders with search, double-click reset, one-click reset all, expressions switcher, physics/blink/breath/gaze toggles, live settled-state idle sleep.
 - **Animation**: Motion clip switcher, play/pause, speed control, interactive timeline scrubber.
 - **Transparent Desktop & Always-on-Top**:
-  - Frameless per-pixel alpha transparent window (`WS_EX_NOREDIRECTIONBITMAP` + DirectComposition + D3D12 on Windows, transparent `CAMetalLayer` + Metal on macOS, transparent GL visual on Linux).
+  - Frameless per-pixel alpha transparent window (`WS_EX_NOREDIRECTIONBITMAP` + DirectComposition + D3D12/D3D11 on Windows, transparent `CAMetalLayer` + Metal on macOS, transparent GL visual + zero-copy OpenGL 3.3 Core on Linux).
+  - Automatic GPU fallback chain (Windows: D3D12 → D3D11 → Software; Linux: OpenGL 3.3 Core → Software) plus explicit `--backend` selection (`auto`, `d3d12`, `d3d11`, `metal`, `opengl`, `vulkan`, `software`).
   - Left-drag moves the frameless window, Right/Middle-drag pans the model, Scroll zooms.
 - **Editor-Aligned UI & Multi-Language**:
   - Exact PSD2Live `ToolColors.Dark` / `ToolColors.Light`, `Corners`, and `FloatingBar` chrome.
@@ -17,7 +18,7 @@ Lightweight, fast-startup cross-platform player for `.p2lrt` rigs and Cubism (`.
 ## Usage
 
 ```bash
-cargo run --release -- [path/to/model.p2lrt | model3.json | .moc3 | .zip] [--transparent] [--topmost]
+cargo run --release -- [path/to/model.p2lrt | model3.json | .moc3 | .zip] [--backend=<auto|d3d12|d3d11|metal|opengl|vulkan|software>] [--transparent] [--topmost]
 ```
 
 ### Shortcuts

@@ -9,31 +9,48 @@ mod textures;
 mod ui;
 
 use app::{AppEvent, LaunchConfig, PlayerApp};
+use gfx::RequestedBackend;
 use std::path::PathBuf;
 use winit::event_loop::EventLoop;
 
-fn parse_args() -> Result<Option<LaunchConfig>, String> {
+const HELP_TEXT: &str = "p2l-player — Lightweight .p2lrt & Cubism player\n\
+Usage: p2l-player [MODEL_PATH] [--backend=<BACKEND>] [--transparent] [--topmost]\n\n\
+Options:\n\
+  --backend=<auto|d3d12|d3d11|metal|opengl|vulkan|software>\n\
+                 Select GPU rendering backend (default: auto)\n\
+  --transparent  Start in frameless transparent desktop mode\n\
+  --topmost      Keep window always on top\n\
+  -h, --help     Show this help message";
+
+fn parse_args_from<I>(args: I) -> Result<Option<LaunchConfig>, String>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut cfg = LaunchConfig {
         initial_model: None,
         start_transparent: false,
         start_topmost: false,
+        backend: RequestedBackend::Auto,
     };
 
-    for arg in std::env::args().skip(1) {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                println!(
-                    "p2l-player — Lightweight .p2lrt & Cubism player\n\
-                     Usage: p2l-player [MODEL_PATH] [--transparent] [--topmost]\n\n\
-                     Options:\n\
-                       --transparent  Start in frameless transparent desktop mode\n\
-                       --topmost      Keep window always on top\n\
-                       -h, --help     Show this help message"
-                );
                 return Ok(None);
             }
             "--transparent" => cfg.start_transparent = true,
             "--topmost" => cfg.start_topmost = true,
+            "--backend" => {
+                let Some(val) = iter.next() else {
+                    return Err("Missing value for --backend (use --help)".to_string());
+                };
+                cfg.backend = RequestedBackend::parse(&val)?;
+            }
+            other if other.starts_with("--backend=") => {
+                let val = &other["--backend=".len()..];
+                cfg.backend = RequestedBackend::parse(val)?;
+            }
             other if other.starts_with('-') => {
                 return Err(format!("Unknown option: {other} (use --help)"));
             }
@@ -43,6 +60,14 @@ fn parse_args() -> Result<Option<LaunchConfig>, String> {
         }
     }
     Ok(Some(cfg))
+}
+
+fn parse_args() -> Result<Option<LaunchConfig>, String> {
+    let parsed = parse_args_from(std::env::args().skip(1))?;
+    if parsed.is_none() {
+        println!("{HELP_TEXT}");
+    }
+    Ok(parsed)
 }
 
 fn main() {
@@ -59,7 +84,7 @@ fn main() {
 
     // Start GPU device/pipeline init, Cubism Core discovery, and initial model I/O + PNG decoding
     // immediately before `EventLoop::build()` and window creation so all three run in parallel.
-    let preinit_gpu = gfx::PreinitGpu::start();
+    let preinit_gpu = gfx::PreinitGpu::start(config.backend);
     let early = app::start_early_startup(config.initial_model.clone());
 
     let t_el = std::time::Instant::now();
@@ -71,5 +96,39 @@ fn main() {
     let mut app = PlayerApp::new(config, proxy, early, preinit_gpu);
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("Event loop exited with error: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &str) -> String {
+        v.to_string()
+    }
+
+    #[test]
+    fn parse_cli_backend_equals_and_split() {
+        let cfg = parse_args_from([s("model.moc3"), s("--backend=d3d11"), s("--topmost")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.initial_model, Some(PathBuf::from("model.moc3")));
+        assert_eq!(cfg.backend, RequestedBackend::D3d11);
+        assert!(cfg.start_topmost);
+        assert!(!cfg.start_transparent);
+
+        let cfg2 = parse_args_from([s("--backend"), s("vulkan"), s("--transparent")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg2.backend, RequestedBackend::Vulkan);
+        assert!(cfg2.start_transparent);
+    }
+
+    #[test]
+    fn parse_cli_help_and_errors() {
+        assert!(parse_args_from([s("--help")]).unwrap().is_none());
+        assert!(parse_args_from([s("--backend=invalid")]).is_err());
+        assert!(parse_args_from([s("--backend")]).is_err());
+        assert!(parse_args_from([s("--unknown")]).is_err());
     }
 }

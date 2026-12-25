@@ -1,4 +1,4 @@
-use crate::gfx::{PreinitGpu, RenderFrameParams, Renderer};
+use crate::gfx::{PreinitGpu, RenderFrameParams, Renderer, RequestedBackend};
 use crate::i18n;
 use crate::player::{self, LoadedRig, PlayerState};
 use crate::ui;
@@ -17,6 +17,7 @@ pub struct LaunchConfig {
     pub initial_model: Option<PathBuf>,
     pub start_transparent: bool,
     pub start_topmost: bool,
+    pub backend: RequestedBackend,
 }
 
 pub enum AppEvent {
@@ -71,6 +72,7 @@ pub fn start_early_startup(initial_model: Option<PathBuf>) -> EarlyStartupHandle
 pub struct PlayerApp {
     early: Option<EarlyStartupHandle>,
     preinit_gpu: Option<PreinitGpu>,
+    requested_backend: RequestedBackend,
     proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
@@ -121,6 +123,7 @@ impl PlayerApp {
         Self {
             early: Some(early),
             preinit_gpu: Some(preinit_gpu),
+            requested_backend: config.backend,
             proxy,
             window: None,
             renderer: None,
@@ -465,7 +468,13 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
 
         let size = window.inner_size();
         let t_ren = Instant::now();
-        match Renderer::new(&window, size.width, size.height, self.preinit_gpu.take()) {
+        match Renderer::new(
+            &window,
+            size.width,
+            size.height,
+            self.requested_backend,
+            self.preinit_gpu.take(),
+        ) {
             Ok(r) => {
                 crate::prof::span_ms("resumed:renderer_new", t_ren);
                 self.state.backend_label = r.backend_name();
