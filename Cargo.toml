@@ -1,0 +1,69 @@
+[package]
+name = "p2l-player"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+description = "Lightweight, fast-startup cross-platform Live2D (.p2lrt & Cubism host) player with transparent desktop pet mode."
+
+[dependencies]
+p2l-runtime = { path = "../psd2live/runtime", default-features = false, features = ["cubism-host"] }
+winit = { version = "0.30", features = ["rwh_06"] }
+raw-window-handle = "0.6"
+egui = { version = "0.31", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.31", default-features = false, features = ["clipboard"] }
+rfd = "0.15"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSString", "NSError"] }
+objc2-quartz-core = { version = "0.3", features = ["CAMetalLayer", "CALayer"] }
+objc2-metal = { version = "0.3", features = [
+    "MTLDevice",
+    "MTLCommandQueue",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLBuffer",
+    "MTLTexture",
+    "MTLPixelFormat",
+    "MTLLibrary",
+    "MTLVertexDescriptor",
+    "MTLSampler",
+    "MTLDrawable",
+    "MTLTypes",
+] }
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSEvent", "NSScreen", "NSColor"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+glutin = "0.32"
+glutin-winit = "0.5"
+glow = "0.16"
+egui_glow = { version = "0.31", default-features = false }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = "z"
+strip = true
+panic = "abort"
