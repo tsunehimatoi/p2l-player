@@ -326,6 +326,7 @@ pub struct MetalRenderer {
     width: u32,
     height: u32,
     adapter_label: String,
+    vsync_enabled: bool,
     fast_exit: bool,
 }
 
@@ -402,6 +403,7 @@ impl MetalRenderer {
             width: w,
             height: h,
             adapter_label: core.adapter_label,
+            vsync_enabled: false,
             fast_exit: false,
         })
     }
@@ -535,6 +537,12 @@ impl MetalRenderer {
     }
 
     pub fn render(&mut self, params: RenderFrameParams<'_>) -> Result<bool, String> {
+        if params.vsync != self.vsync_enabled {
+            unsafe {
+                let _: () = objc2::msg_send![&*self.layer, setDisplaySyncEnabled: params.vsync];
+            }
+            self.vsync_enabled = params.vsync;
+        }
         let w = params.width.max(1);
         let h = params.height.max(1);
         if w != self.width || h != self.height {

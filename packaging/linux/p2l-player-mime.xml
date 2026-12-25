@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-p2lrt">
+    <comment>P2LRT Live2D Runtime Model</comment>
+    <comment xml:lang="zh_CN">P2LRT Live2D 运行时模型</comment>
+    <comment xml:lang="ja">P2LRT Live2D ランタイムモデル</comment>
+    <comment xml:lang="ko">P2LRT Live2D 런타임 모델</comment>
+    <glob pattern="*.p2lrt"/>
+  </mime-type>
+  <mime-type type="application/x-live2d-moc3">
+    <comment>Live2D Cubism Model (.moc3)</comment>
+    <comment xml:lang="zh_CN">Live2D Cubism 模型（.moc3）</comment>
+    <comment xml:lang="ja">Live2D Cubism モデル（.moc3）</comment>
+    <comment xml:lang="ko">Live2D Cubism 모델(.moc3)</comment>
+    <glob pattern="*.moc3"/>
+  </mime-type>
+  <mime-type type="application/x-live2d-model3+json">
+    <comment>Live2D Cubism Model Manifest (.model3.json)</comment>
+    <comment xml:lang="zh_CN">Live2D Cubism 模型配置（.model3.json）</comment>
+    <comment xml:lang="ja">Live2D Cubism モデル定義（.model3.json）</comment>
+    <comment xml:lang="ko">Live2D Cubism 모델 매니페스트(.model3.json)</comment>
+    <sub-class-of type="application/json"/>
+    <glob weight="60" pattern="*.model3.json"/>
+  </mime-type>
+  <mime-type type="application/x-live2d-qdpreview">
+    <comment>Live2D Quick Preview Bundle (.qdpreview)</comment>
+    <comment xml:lang="zh_CN">Live2D 快速预览包（.qdpreview）</comment>
+    <comment xml:lang="ja">Live2D クイックプレビューパッケージ（.qdpreview）</comment>
+    <comment xml:lang="ko">Live2D 빠른 미리보기 번들(.qdpreview)</comment>
+    <glob pattern="*.qdpreview"/>
+  </mime-type>
+</mime-info>

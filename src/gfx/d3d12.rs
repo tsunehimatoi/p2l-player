@@ -72,9 +72,20 @@ struct FrameCtx {
 }
 
 impl FrameCtx {
-    fn reset_upload(&mut self) {
+    fn reset_upload(&mut self, device: &ID3D12Device) {
         self.upload_used = 0;
         self.retired.clear();
+        // Shrink any temporary oversized UI upload buffer (> 4 MiB) once its fence has completed.
+        if self.upload_cap > 4 * 1024 * 1024 {
+            let target = 256 * 1024;
+            if let Ok(fresh) = create_upload_buffer(device, target) {
+                if let Ok(ptr) = map_buffer(&fresh) {
+                    self.upload_buf = fresh;
+                    self.upload_ptr = ptr;
+                    self.upload_cap = target;
+                }
+            }
+        }
     }
 
     fn alloc_upload(&mut self, device: &ID3D12Device, size: usize, align: usize) -> Result<(u64, *mut u8, u64), String> {
@@ -559,7 +570,7 @@ impl D3d12InspectorSurface {
         let bb_idx = unsafe { self.swap_chain.GetCurrentBackBufferIndex() } as usize;
         let frame_val = self.frames[bb_idx].fence_value;
         self.wait_fence(frame_val);
-        self.frames[bb_idx].reset_upload();
+        self.frames[bb_idx].reset_upload(device);
 
         unsafe {
             self.frames[bb_idx]
@@ -1422,7 +1433,7 @@ impl D3d12Renderer {
         let bb_idx = unsafe { self.swap_chain.GetCurrentBackBufferIndex() } as usize;
         let frame_val = self.frames[bb_idx].fence_value;
         self.wait_fence(frame_val);
-        self.frames[bb_idx].reset_upload();
+        self.frames[bb_idx].reset_upload(&self.device);
 
         unsafe {
             self.frames[bb_idx]
@@ -1677,10 +1688,11 @@ impl D3d12Renderer {
                 .map_err(|e| format!("CommandList Close failed: {e}"))?;
             let list: ID3D12CommandList = self.cmd_list.cast().map_err(|e| e.to_string())?;
             self.queue.ExecuteCommandLists(&[Some(list)]);
-            // DirectComposition flip-model swapchains are composited tear-free by DWM even at
-            // sync_interval = 0, unlocking uncapped >240 FPS without VBlank stalls.
+            // DirectComposition flip-model swapchains present tear-free via DWM at sync_interval=0
+            // for low-latency / high-refresh pacing, or sync_interval=1 when VSync is selected.
             self.first_present_done = true;
-            let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
+            let sync_interval = if params.vsync { 1 } else { 0 };
+            let _ = self.swap_chain.Present(sync_interval, DXGI_PRESENT(0));
             self.fence_counter += 1;
             let fv = self.fence_counter;
             let _ = self.queue.Signal(&self.fence, fv);

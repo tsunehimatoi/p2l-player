@@ -6,99 +6,123 @@
 
 # p2l-player
 
-**Lightweight, Fast-Startup Cross-Platform Live2D Model Viewer**<br>
-Standalone previewer for `.p2lrt` rigs and Cubism (`.moc3` / `.model3.json` / `.zip`) models<br>
-Powered by [`p2l-runtime`](https://github.com/tsunehimatoi/p2l-runtime) (`cubism-host`), styled to match the [PSD2Live](https://github.com/tsunehimatoi/psd2live) desktop editor
+**Fast, lightweight cross-platform Live2D (`.p2lrt` & Cubism) viewer and live folder wall.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563eb?style=flat-square&labelColor=1f2937)](LICENSE)
-[![Ecosystem: PSD2Live](https://img.shields.io/badge/Ecosystem-PSD2Live-4ec9b0?style=flat-square&labelColor=1f2937)](https://github.com/tsunehimatoi/psd2live)
+[![Releases](https://img.shields.io/github/v/release/tsunehimatoi/p2l-player?style=flat-square&labelColor=1f2937&color=4ec9b0)](https://github.com/tsunehimatoi/p2l-player/releases)
+
+<br>
+
+<img src="assets/screenshots/showcase.jpg" alt="p2l-player showcase" width="100%">
+
+<sub>20-column live folder wall (5,704 models @ 494 FPS, third-party models blurred), independent single-model preview (996 FPS), frameless transparent desktop mode, and standalone GPU Inspector windows.</sub>
 
 </div>
 
 ---
 
-## PSD2Live Ecosystem
+## Features
 
-`p2l-player` is the dedicated lightweight desktop model viewer in the **PSD2Live (`P2L`)** open-source 2D rigging & animation suite:
-
-| Component | Role & Core Capabilities | Entrypoint / Repository | License |
-| --- | --- | --- | --- |
-| **`p2l-desktop`** | Full desktop 2D rigging & animation editor; includes **`p2l companion`** tray mode for on-demand Dock panels | [`tsunehimatoi/psd2live`](https://github.com/tsunehimatoi/psd2live) | GPL-3.0 |
-| **`p2l-cli`** | Headless CLI engine: multi-instance daemons (`server`), RPC (`call`), offline manual (`help`), and batch export | [`tsunehimatoi/psd2live`](https://github.com/tsunehimatoi/psd2live) | GPL-3.0 |
-| **`p2l-mcp`** | Local MCP interface (Streamable HTTP & native Stdio) for AI Agents sharing the editor's branching history | [`README4AGENT`](https://github.com/tsunehimatoi/psd2live/blob/master/README4AGENT.md) | GPL-3.0 |
-| **`p2l-runtime`** | Pure-Rust embeddable runtime & unified C ABI 1.8 for `.p2lrt` and optional `.moc3` host loading, with multi-backend GPU & software renderers | [`tsunehimatoi/p2l-runtime`](https://github.com/tsunehimatoi/p2l-runtime) | MIT |
-| **`p2l-player`** *(this repo)* | Standalone lightweight cross-platform Live2D viewer focused on fast model preview, parameters, and animation playback | [`tsunehimatoi/p2l-player`](https://github.com/tsunehimatoi/p2l-player) | MIT |
-| **Extensions & Examples** | Standalone `plugin-sdk`, `ComfyUI-PSD2Live-Bridge`, and community examples & workflows | [`tsunehimatoi/psd2live-examples`](https://github.com/tsunehimatoi/psd2live-examples) | MIT / GPL-3.0 |
-
-```mermaid
-flowchart LR
-    A["p2l-desktop / p2l-cli / p2l-mcp<br/>(Authoring & Export)"] -->|".p2lrt / .moc3"| B["p2l-runtime<br/>(MIT · Rust · C ABI 1.8 · Multi-GPU)"]
-    C["External Cubism Models<br/>(.moc3 / .model3.json / .zip)"] -.->|"Optional cubism-host"| B
-    B --> D["p2l-player<br/>(Standalone Lightweight Viewer)"]
-    B --> E["Web · Godot 4 · Unity · C/C++ · Mobile"]
-```
+- **Supported Formats**: `.p2lrt`, `.model3.json`, `.moc3`, `.zip`, `QDPREVIEW`, or any directory. Powered by [`p2l-runtime`](https://github.com/tsunehimatoi/p2l-runtime) (part of the [PSD2Live](https://github.com/tsunehimatoi/psd2live) project).
+- **Real-Time Folder Wall (`--grid`)**: Recursively scans entire folders with zero background daemon and **renders & animates every visible model live on GPU — not static thumbnails**. Supports 4–20 columns (`Ctrl + Wheel`), model-order scroll anchoring, multi-facet filtering & sorting (`-term` exclude), adaptive DPI texture LOD (`512`/`1024`/`2048`), persistent lossless `P2LT` texture cache, and frosted hover info cards.
+- **Multi-Window & Independent Inspector**: Clicking a model opens a new independent preview window; standalone native GPU Inspector window (`Details · <model>`) exposes file/folder/texture/VRAM details, live parameter sliders with key-point snapping & overrides, motion/expression playback, live GPU adapter & backend hot-switching, and frame-rate / VSync control (`VSync`, `60`, `120`, `240 FPS`, `Uncapped`).
+- **Desktop & OS Integration**: Frameless transparent desktop mode, always-on-top pin, Grid & Single right-click context menus (reveal in folder, copy path/name, filter by folder, reload), OS installers with file associations & Explorer/Finder/XDG folder actions, hardened local path/archive loading, and automatic `English` / `简体中文` / `日本語` / `한국어` localization.
 
 ---
 
-## Highlights
+## Performance
 
-- **Fast Cold Start & Compact Footprint**: Pure Rust (`winit` + `egui` + zero-copy native GPU rendering), build-time precompiled D3D12 DXBC and Metal `.metallib` shaders, parallel GPU/model initialization, and parallel PNG decoding with premultiplied upload.
-- **Native Hardware Acceleration & Automatic Fallback**: Uses `p2l-runtime`'s built-in GPU backends directly without external graphics frameworks, with automatic fallback when a primary GPU API is unavailable.
-- **Preview, Parameters & Animation**:
-  - Pan, zoom, fit canvas, pixel-accurate hit-area clicks, drag-and-drop or CLI loading.
-  - Background selector (Dark / Light / Checkerboard / Frameless Transparent Desktop) and always-on-top pin toggle.
-  - Grouped parameter tracks with search, key-point snapping, right-click key-point selection, and live parameter overrides during animation playback.
-  - Expressions, motion clips with interactive timeline scrubber, and physics / blink / breath / gaze toggles.
-- **Editor-Aligned UI & 4 Languages**: Shares the compact DCC palette, iconography, and typography of `p2l-desktop`, with automatic locale detection for `English`, `简体中文`, `日本語`, and `한국어`.
+| Metric | Measured Result |
+| --- | --- |
+| Single-Model Preview | **996+ FPS** (D3D12 zero-copy) |
+| Live Folder Wall (6 cols / 20 cols, 240+ models) | **1,400+ FPS / 494+ FPS** |
+| Directory Scan (5,704 models, zero daemon) | **~202 ms** (`Win32 Fast`) |
+| 120-Model Batch Load (512 / 1024 LOD) | **80 ms (1,496/s) / 113 ms (1,065/s)** cached · **1.5 s (79/s)** cold |
+| Sequential Disk Read / Binary Size | **9.18 GB/s** · **~5.1 MB** |
 
-## Platform & GPU Backend Support
+### vs. Live2D Cubism 5.3 Viewer (Ratio, higher = faster / leaner)
 
-| Platform | Default Backend & Fallback | Explicit `--backend` Options | Transparent Desktop |
+Runtime footprint: **58× smaller** (`4.87 MB` single binary vs. `283.7 MB` bundled runtime).
+
+| Scenario | Startup | Load | Peak RAM | Steady CPU (240 vs. 60 FPS) | Close |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Empty Launch | **61.1×** | — | **1.42×** | **1.0×** (`0.00%` idle) | **1.63×** |
+| 8K Single-Page (31 MB) | **18.3×** | **6.51×** | **2.68×** | **2.26×** | **2.41×** |
+| 6×8K Multi-Page (94 MB) | **21.0×** | **9.55×** | **1.99×** | **4.15×** | **4.17×** |
+| 16K Single-Page (58 MB) | **233.8×** | **4.12×** | **1.55×** | **5.17×** | **2.42×** |
+
+<details>
+<summary>Detailed environment &amp; per-stage breakdown</summary>
+
+- **Test rig**: Intel Core Ultra 9 275HX (24 cores), Samsung PM9A1 PCIe 4.0 NVMe SSD, Windows 11, Direct3D 12, `--release` (~5.11 MB), real library of **5,704 `.model3.json` models** (including 8K/16K atlases and 880 KB manifests with 622 motions).
+- **Rig load (`fast_rig`)**: **6.60 ms** avg (`4.29 ms` p50).
+- **Texture decode (60-model sample, 109 pages incl. 3× 8K)**: **73.19 ms** cold (streaming SIMD `fdeflate` + L1 downsample) / **0.60 ms** warm (`P2LT` cache, ~442 KB/page).
+- **120-model jump throughput (24T)**: `2.22 GB/s` decoded BGRA @ 512 LOD (80.2 ms warm) · `6.28 GB/s` @ 1024 LOD (112.7 ms warm).
+- **Top-20 largest 880 KB manifests (622 motions + 2,034 sound refs each, 512 LOD cold)**: **46.2 ms/model** serial (`< 80 ms` wall-clock on 22 threads).
+- **D3D12 GPU upload & draw (35 models @ 512 LOD)**: **0.78 ms/model** upload (`1.47 GB/s` w/ mipmaps; `0.49 ms` / `2.35 GB/s` w/o mipmaps), **0.59 ms/model** draw.
+- **Comparison note (Dedicated VRAM)**: `p2l-player` uses `0.65×–0.96×` Dedicated VRAM efficiency vs. Cubism 5.3 Viewer on loaded models due to full D3D12 mipmap chains, while keeping total system RAM `1.55×–2.68×` lower.
+
+Reproduce on your own collection:
+
+```bash
+P2L_BENCH_DIR=/path/to/models cargo test --release bench_real_collection -- --ignored --nocapture
+```
+
+</details>
+
+---
+
+## Install & File Associations
+
+Download prebuilt packages from [GitHub Releases](https://github.com/tsunehimatoi/p2l-player/releases):
+
+- **Windows**:
+  - **Installer**: Run `p2l-player-v*-windows-<arch>-setup.exe` (associates `.p2lrt`, `.moc3`, `.qdpreview`, registers **Open With** for `.model3.json`, and adds Explorer folder right-click **Browse Live2D Models with p2l-player**).
+  - **WinGet**: `winget install tsunehimatoi.p2l-player`
+  - **Portable**: Extract `p2l-player-v*-windows-<arch>.zip` and run `p2l-player.exe`.
+- **macOS**: Open `p2l-player-v*-macos-universal.dmg` and drag `p2l-player.app` to `/Applications` (registers Finder document & folder associations for `.p2lrt`, `.moc3`, `.qdpreview`, `.model3.json`, and folders).
+- **Linux**: Extract `p2l-player-v*-linux-<arch>.tar.gz` and run `./install-desktop.sh` (installs desktop entry, MIME associations, and `~/.local/bin/p2l-player` without root; run `./install-desktop.sh --uninstall` to remove).
+
+---
+
+## Platforms & GPU Backends
+
+| Platform | Default Backend & Fallback | `--backend` Options | Transparent Desktop |
 | --- | --- | --- | --- |
-| **Windows** | Direct3D 12 (zero-copy) → Direct3D 11 (zero-copy) → Software | `auto`, `d3d12`, `d3d11`, `vulkan`, `software` | Per-pixel DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) |
-| **macOS** | Metal (zero-copy) | `auto`, `metal`, `vulkan`, `software` | Transparent `CAMetalLayer` |
-| **Linux** | OpenGL 3.3 Core (zero-copy) → Software | `auto`, `opengl`, `vulkan`, `software` | Transparent EGL / GLX surface |
+| **Windows** | Direct3D 12 → Direct3D 11 → Software | `auto`, `d3d12`, `d3d11`, `vulkan`, `software` | DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) |
+| **macOS** | Metal → Software | `auto`, `metal`, `software` | Transparent `CAMetalLayer` |
+| **Linux** | OpenGL 3.3 Core → Software | `auto`, `opengl`, `vulkan`, `software` | Transparent EGL / GLX |
 
-## Build & Run
+## CLI & Shortcuts
 
-Requires Rust 1.87+.
+```bash
+p2l-player [MODEL_OR_FOLDER] [--grid] [--backend=<auto|d3d12|d3d11|metal|opengl|vulkan|software>] [--gpu=<auto|0xLUID|INDEX>] [--transparent] [--topmost]
+```
+
+- `--grid` Open a directory directly in the live folder wall.
+- `--gpu=<auto|0xLUID|INDEX>` Pick GPU adapter (`auto` prefers highest-VRAM discrete GPU).
+- `--backend=...` Select graphics backend (`auto` default).
+- `--transparent` / `--topmost` Start frameless transparent or always on top.
+- `P2L_TEX_CACHE_DIR=off` Disable the persistent `P2LT` texture disk cache (or set a custom path).
+
+| Key | Action | Key | Action |
+| --- | --- | --- | --- |
+| `O` | Open model | `Space` | Play / Pause |
+| `B` | Browse folder (Grid) | `Tab` | Toggle Inspector window |
+| `G` | Toggle Grid / Single view | `D` | Transparent desktop |
+| `F` | Toggle FPS HUD | `T` | Always on top |
+| `Ctrl + Wheel` | Grid columns (4–20) | `R` / `Esc` | Reset view / Exit overlay |
+
+## Build from Source
+
+Requires Rust 1.87+:
 
 ```bash
 cargo build --release
-cargo run --release -- [MODEL_PATH] [--backend=<auto|d3d12|d3d11|metal|opengl|vulkan|software>] [--transparent] [--topmost]
 ```
-
-**Supported model inputs**: `.p2lrt`, `.model3.json`, `.moc3`, `.zip`, `QDPREVIEW`, or a model directory.
-
-**CLI options**:
-- `--backend=<auto|d3d12|d3d11|metal|opengl|vulkan|software>`: Select rendering backend (default: `auto`)
-- `--transparent`: Start in frameless transparent desktop mode
-- `--topmost`: Keep window always on top
-- `-h`, `--help`: Show CLI help
-
-### Local `p2l-runtime` Development
-
-When developing alongside a sibling checkout of `psd2live` at `../psd2live`, create a gitignored `.cargo/config.toml` to point at the local runtime crate:
-
-```toml
-[patch."https://github.com/tsunehimatoi/psd2live.git"]
-p2l-runtime = { path = "../psd2live/runtime" }
-```
-
-## Keyboard Shortcuts
-
-| Key | Action |
-| --- | --- |
-| `O` | Open model |
-| `Space` | Play / Pause motion |
-| `Tab` | Toggle parameter & animation drawer |
-| `D` | Toggle transparent desktop mode |
-| `T` | Toggle always-on-top pin |
-| `R` | Reset camera view |
-| `Esc` | Exit transparent desktop / close drawer |
 
 ## License & Third-Party Notice
 
 Licensed under the [MIT License](LICENSE).
 
-This project is an independent open-source viewer with no affiliation, sponsorship, or endorsement from Live2D Inc. Neither this repository nor its builds include or distribute any Live2D Cubism SDK binaries, headers, or proprietary components. To load `.moc3` / `.model3.json` models, obtain the official `Live2DCubismCore` shared library (`.dll` / `.dylib` / `.so`) from official channels, load it via standard search paths or the in-app **Options** tab, and ensure your usage complies with Live2D Inc.'s applicable license terms.
+This project is an independent open-source viewer with no affiliation, sponsorship, or endorsement from Live2D Inc., and does not bundle any Live2D Cubism SDK binaries or headers. To load `.moc3` / `.model3.json` models, obtain `Live2DCubismCore` (`.dll` / `.dylib` / `.so`) from official channels, load it via standard search paths or the **Options** tab, and comply with Live2D Inc.'s license terms.

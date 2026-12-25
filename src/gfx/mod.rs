@@ -107,6 +107,7 @@ pub struct RenderFrameParams<'a> {
     pub pixels_per_point: f32,
     pub background: BackgroundMode,
     pub dark_theme: bool,
+    pub vsync: bool,
     pub rig_draws: &'a [RigDrawItem<'a>],
     pub egui_textures_delta: &'a egui::TexturesDelta,
     pub egui_primitives: &'a [egui::ClippedPrimitive],

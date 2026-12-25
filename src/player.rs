@@ -537,6 +537,50 @@ pub enum ViewMode {
     Grid,
 }
 
+/// Frame-rate pacing & VSync policy for active rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameRateLimit {
+    VSync,
+    Fps60,
+    Fps120,
+    Fps240,
+    Uncapped,
+}
+
+impl FrameRateLimit {
+    pub const ALL: [Self; 5] = [
+        Self::VSync,
+        Self::Fps60,
+        Self::Fps120,
+        Self::Fps240,
+        Self::Uncapped,
+    ];
+
+    pub fn target_fps(self) -> Option<u32> {
+        match self {
+            Self::Fps60 => Some(60),
+            Self::Fps120 => Some(120),
+            Self::Fps240 => Some(240),
+            Self::VSync | Self::Uncapped => None,
+        }
+    }
+
+    pub fn is_vsync(self) -> bool {
+        matches!(self, Self::VSync)
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        let s = i18n::tr(lang);
+        match self {
+            Self::VSync => s.fps_limit_vsync,
+            Self::Fps60 => "60 FPS",
+            Self::Fps120 => "120 FPS",
+            Self::Fps240 => "240 FPS",
+            Self::Uncapped => s.fps_limit_uncapped,
+        }
+    }
+}
+
 /// Selectable GPU adapter entry shown in the Inspector's Options tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuAdapterOption {
@@ -600,6 +644,8 @@ pub struct PlayerState {
     pub selected_gpu_luid: Option<u64>,
     /// Selected render backend id (`"auto"`, `"d3d12"`, `"d3d11"`, `"metal"`, `"opengl"`, `"vulkan"`, `"software"`).
     pub selected_backend_id: String,
+    /// Frame-rate limit / VSync mode (default `Fps240`).
+    pub frame_rate_limit: FrameRateLimit,
     pub last_hit_label: Option<(String, f32)>,
 }
 
@@ -645,6 +691,7 @@ impl Default for PlayerState {
             available_gpus: Vec::new(),
             selected_gpu_luid: None,
             selected_backend_id: "auto".to_string(),
+            frame_rate_limit: FrameRateLimit::Fps240,
             last_hit_label: None,
         }
     }
@@ -1365,5 +1412,19 @@ mod tests {
         });
         state.language = Language::ZhCn;
         assert_eq!(state.inspector_window_title(), "详情 haru.p2lrt");
+    }
+
+    #[test]
+    fn frame_rate_limit_targets_and_defaults() {
+        let state = PlayerState::default();
+        assert_eq!(state.frame_rate_limit, FrameRateLimit::Fps240);
+        assert_eq!(FrameRateLimit::VSync.target_fps(), None);
+        assert!(FrameRateLimit::VSync.is_vsync());
+        assert_eq!(FrameRateLimit::Fps60.target_fps(), Some(60));
+        assert_eq!(FrameRateLimit::Fps120.target_fps(), Some(120));
+        assert_eq!(FrameRateLimit::Fps240.target_fps(), Some(240));
+        assert_eq!(FrameRateLimit::Uncapped.target_fps(), None);
+        assert!(!FrameRateLimit::Uncapped.is_vsync());
+        assert_eq!(FrameRateLimit::ALL.len(), 5);
     }
 }

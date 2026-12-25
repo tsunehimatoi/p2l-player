@@ -9,8 +9,8 @@ use crate::grid::{
 };
 use crate::i18n::{self, Language};
 use crate::player::{
-    format_bytes, format_unix_timestamp, BackgroundMode, DrawerTab, GpuAdapterOption,
-    ModelFileInfoSnapshot, PlayerState, ViewMode,
+    format_bytes, format_unix_timestamp, BackgroundMode, DrawerTab, FrameRateLimit,
+    GpuAdapterOption, ModelFileInfoSnapshot, PlayerState, ViewMode,
 };
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Margin, Order, Pos2, Rect, RichText,
@@ -2047,6 +2047,28 @@ fn draw_options_tab(ui: &mut egui::Ui, state: &mut PlayerState, actions: &mut Ui
                     actions.select_backend_id = Some(nb);
                 }
 
+                ui.add_space(6.0);
+
+                // Frame Rate / VSync selector
+                ui.label(RichText::new(s.fps_limit_label).color(p.text_primary).size(11.0));
+                ui.add_space(2.0);
+                egui::ComboBox::from_id_salt("opt_fps_limit_combo")
+                    .width(combo_w)
+                    .selected_text(
+                        RichText::new(state.frame_rate_limit.label(state.language)).size(11.0),
+                    )
+                    .show_ui(ui, |ui| {
+                        for mode in FrameRateLimit::ALL {
+                            let active = state.frame_rate_limit == mode;
+                            if ui
+                                .selectable_label(active, mode.label(state.language))
+                                .clicked()
+                            {
+                                state.frame_rate_limit = mode;
+                            }
+                        }
+                    });
+
                 if !state.backend_label.is_empty() {
                     ui.add_space(5.0);
                     egui::Frame::new()
@@ -3694,6 +3716,36 @@ mod tests {
             |ctx| {
                 let _ = build_ui(ctx, &mut state);
             },
+        );
+    }
+
+    #[test]
+    fn empty_idle_ui_settles_without_continuous_repaints() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, true);
+
+        let mut state = PlayerState::default();
+        let screen = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(720.0, 820.0));
+        let mut last_delay = std::time::Duration::ZERO;
+        for frame in 0..10 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame as f64 * 0.016),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                let _ = build_ui(ctx, &mut state);
+            });
+            last_delay = out
+                .viewport_output
+                .values()
+                .map(|v| v.repaint_delay)
+                .min()
+                .unwrap_or(std::time::Duration::MAX);
+        }
+        assert!(
+            last_delay >= std::time::Duration::from_secs(60),
+            "empty idle UI must not request continuous repaints (got repaint_delay={last_delay:?})"
         );
     }
 }

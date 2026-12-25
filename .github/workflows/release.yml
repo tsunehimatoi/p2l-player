@@ -86,7 +86,7 @@ jobs:
           cargo test --locked
           cargo build --locked --release
 
-      - name: Verify and package Windows ZIP
+      - name: Verify and package Windows ZIP and Setup installer
         shell: pwsh
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -110,6 +110,43 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage, "dist/archives" | Out-Null
           Copy-Item $exe, "LICENSE", "README.md", "README.zh.md" -Destination $stage -Force
           Compress-Archive -Path $stage -DestinationPath "dist/archives/p2l-player-v$env:VERSION-windows-$env:ARCH.zip" -Force
+
+          # Locate Inno Setup 6 compiler (install if missing, e.g. on windows-11-arm)
+          function Find-Iscc {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            foreach ($candidate in @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $candidate) { return $candidate }
+            }
+            return $null
+          }
+
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            Write-Host "ISCC.exe not found; installing Inno Setup 6..."
+            if (Get-Command winget -ErrorAction SilentlyContinue) {
+              winget install --id JRSoftware.InnoSetup --exact --silent --accept-package-agreements --accept-source-agreements
+            } elseif (Get-Command choco -ErrorAction SilentlyContinue) {
+              choco install innosetup -y --no-progress
+            }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) { throw "Failed to locate or install Inno Setup 6 (ISCC.exe)" }
+
+          & $iscc `
+            "/DAppVersion=$env:VERSION" `
+            "/DAppImage=$(Resolve-Path $stage)" `
+            "/DOutputDir=$(Resolve-Path 'dist/archives')" `
+            "/DIconFile=$(Resolve-Path 'assets/icons/p2l-player.ico')" `
+            "/DArch=$env:ARCH" `
+            "packaging/windows/p2l-player.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+          $setupExe = "dist/archives/p2l-player-v$env:VERSION-windows-$env:ARCH-setup.exe"
+          if (-not (Test-Path $setupExe)) { throw "Missing setup installer: $setupExe" }
 
       - uses: actions/upload-artifact@v7
         with:
@@ -170,7 +207,7 @@ jobs:
           done
           iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/p2l-player.icns"
 
-          # 3. Info.plist
+          # 3. Info.plist with UTIs and Document Types for Live2D / P2LRT models & folders
           cat > "$APP/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -203,21 +240,152 @@ jobs:
             <key>CFBundleDocumentTypes</key>
             <array>
               <dict>
+                <key>CFBundleTypeName</key>
+                <string>P2LRT Live2D Runtime Model</string>
+                <key>CFBundleTypeRole</key>
+                <string>Viewer</string>
                 <key>CFBundleTypeExtensions</key>
                 <array>
                   <string>p2lrt</string>
-                  <string>moc3</string>
-                  <string>json</string>
                 </array>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>io.github.psd2live.p2lrt</string>
+                </array>
+                <key>LSHandlerRank</key>
+                <string>Owner</string>
+              </dict>
+              <dict>
                 <key>CFBundleTypeName</key>
-                <string>Live2D / P2LRT Model</string>
+                <string>Live2D Quick Preview Bundle</string>
                 <key>CFBundleTypeRole</key>
                 <string>Viewer</string>
+                <key>CFBundleTypeExtensions</key>
+                <array>
+                  <string>qdpreview</string>
+                </array>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>io.github.psd2live.qdpreview</string>
+                </array>
+                <key>LSHandlerRank</key>
+                <string>Owner</string>
+              </dict>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>Live2D Cubism Model (.moc3)</string>
+                <key>CFBundleTypeRole</key>
+                <string>Viewer</string>
+                <key>CFBundleTypeExtensions</key>
+                <array>
+                  <string>moc3</string>
+                </array>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>io.github.psd2live.moc3</string>
+                </array>
+                <key>LSHandlerRank</key>
+                <string>Alternate</string>
+              </dict>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>Live2D Cubism Model Manifest (.model3.json)</string>
+                <key>CFBundleTypeRole</key>
+                <string>Viewer</string>
+                <key>CFBundleTypeExtensions</key>
+                <array>
+                  <string>json</string>
+                </array>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>public.json</string>
+                </array>
+                <key>LSHandlerRank</key>
+                <string>Alternate</string>
+              </dict>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>Live2D Models Folder</string>
+                <key>CFBundleTypeRole</key>
+                <string>Viewer</string>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>public.folder</string>
+                </array>
+                <key>LSHandlerRank</key>
+                <string>Alternate</string>
+              </dict>
+            </array>
+            <key>UTExportedTypeDeclarations</key>
+            <array>
+              <dict>
+                <key>UTTypeIdentifier</key>
+                <string>io.github.psd2live.p2lrt</string>
+                <key>UTTypeDescription</key>
+                <string>P2LRT Live2D Runtime Model</string>
+                <key>UTTypeConformsTo</key>
+                <array>
+                  <string>public.data</string>
+                </array>
+                <key>UTTypeTagSpecification</key>
+                <dict>
+                  <key>public.filename-extension</key>
+                  <array>
+                    <string>p2lrt</string>
+                  </array>
+                  <key>public.mime-type</key>
+                  <array>
+                    <string>application/x-p2lrt</string>
+                  </array>
+                </dict>
+              </dict>
+              <dict>
+                <key>UTTypeIdentifier</key>
+                <string>io.github.psd2live.moc3</string>
+                <key>UTTypeDescription</key>
+                <string>Live2D Cubism Model (.moc3)</string>
+                <key>UTTypeConformsTo</key>
+                <array>
+                  <string>public.data</string>
+                </array>
+                <key>UTTypeTagSpecification</key>
+                <dict>
+                  <key>public.filename-extension</key>
+                  <array>
+                    <string>moc3</string>
+                  </array>
+                  <key>public.mime-type</key>
+                  <array>
+                    <string>application/x-live2d-moc3</string>
+                  </array>
+                </dict>
+              </dict>
+              <dict>
+                <key>UTTypeIdentifier</key>
+                <string>io.github.psd2live.qdpreview</string>
+                <key>UTTypeDescription</key>
+                <string>Live2D Quick Preview Bundle</string>
+                <key>UTTypeConformsTo</key>
+                <array>
+                  <string>public.data</string>
+                </array>
+                <key>UTTypeTagSpecification</key>
+                <dict>
+                  <key>public.filename-extension</key>
+                  <array>
+                    <string>qdpreview</string>
+                  </array>
+                  <key>public.mime-type</key>
+                  <array>
+                    <string>application/x-live2d-qdpreview</string>
+                  </array>
+                </dict>
               </dict>
             </array>
           </dict>
           </plist>
           PLIST
+          plutil -lint "$APP/Contents/Info.plist"
 
           # 4. Ad-hoc sign bundle
           codesign --force --deep --sign - "$APP"
@@ -292,16 +460,25 @@ jobs:
           mkdir -p "$STAGE" dist/archives
           cp target/release/p2l-player "$STAGE/"
           cp assets/icons/p2l-player.png "$STAGE/"
+          cp packaging/linux/install-desktop.sh "$STAGE/"
+          chmod +x "$STAGE/install-desktop.sh"
+          cp packaging/linux/p2l-player-mime.xml "$STAGE/"
           cp LICENSE README.md README.zh.md "$STAGE/"
           cat > "$STAGE/p2l-player.desktop" <<'DESKTOP'
           [Desktop Entry]
           Type=Application
           Name=p2l-player
-          Comment=Lightweight cross-platform Live2D (.p2lrt & Cubism) viewer
+          Comment=Fast, lightweight Live2D (.p2lrt & Cubism) viewer and folder wall
           Exec=p2l-player %f
           Icon=p2l-player
           Terminal=false
           Categories=Graphics;AudioVideo;Viewer;
+          MimeType=application/x-p2lrt;application/x-live2d-moc3;application/x-live2d-model3+json;application/x-live2d-qdpreview;inode/directory;
+          Actions=browse-folder;
+
+          [Desktop Action browse-folder]
+          Name=Browse Live2D Models Folder
+          Exec=p2l-player --grid %f
           DESKTOP
           tar -czf "dist/archives/p2l-player-v${VERSION}-linux-${ARCH}.tar.gz" -C dist "p2l-player-v${VERSION}-linux-${ARCH}"
 
@@ -333,7 +510,7 @@ jobs:
           set -euo pipefail
           rm -rf "$RELEASE_DIR"
           mkdir -p "$RELEASE_DIR"
-          find "$ARTIFACTS_DIR" -type f \( -name '*.zip' -o -name '*.tar.gz' -o -name '*.dmg' \) -exec cp {} "$RELEASE_DIR/" \;
+          find "$ARTIFACTS_DIR" -type f \( -name '*.exe' -o -name '*.zip' -o -name '*.tar.gz' -o -name '*.dmg' \) -exec cp {} "$RELEASE_DIR/" \;
 
           if find "$RELEASE_DIR" -iname '*Live2DCubismCore*' | grep -q .; then
             echo "::error::Cubism SDK binary detected in release assets!"
@@ -358,12 +535,13 @@ jobs:
           RELEASE_DIR: ${{ runner.temp }}/p2l-player-release
         run: |
           set -euo pipefail
-          NOTES="Lightweight cross-platform Live2D (\`.p2lrt\` & Cubism host) viewer \`${TAG}\` (MIT License), powered by [\`p2l-runtime\`](https://github.com/tsunehimatoi/p2l-runtime).
+          NOTES="Fast, lightweight cross-platform Live2D (\`.p2lrt\` & Cubism host) viewer and folder wall \`${TAG}\` (MIT License), powered by [\`p2l-runtime\`](https://github.com/tsunehimatoi/p2l-runtime).
 
           ### Packages
-          - **Windows**: \`p2l-player-v${VERSION}-windows-x64.zip\`, \`p2l-player-v${VERSION}-windows-arm64.zip\` (Direct3D 12 → Direct3D 11 → Software, DirectComposition transparent desktop)
-          - **macOS**: \`p2l-player-v${VERSION}-macos-universal.dmg\`, \`p2l-player-v${VERSION}-macos-universal.tar.gz\` (Apple Silicon + Intel universal2, native Metal)
-          - **Linux**: \`p2l-player-v${VERSION}-linux-x86_64.tar.gz\`, \`p2l-player-v${VERSION}-linux-aarch64.tar.gz\` (OpenGL 3.3 Core → Software)
+          - **Windows Setup Installer (recommended)**: \`p2l-player-v${VERSION}-windows-x64-setup.exe\`, \`p2l-player-v${VERSION}-windows-arm64-setup.exe\` (registers \`.p2lrt\` / \`.moc3\` / \`.qdpreview\`, Explorer \"Open With\" for \`.model3.json\`, and folder context menu \"Browse Live2D Models with p2l-player\")
+          - **Windows Portable ZIP**: \`p2l-player-v${VERSION}-windows-x64.zip\`, \`p2l-player-v${VERSION}-windows-arm64.zip\` (Direct3D 12 → Direct3D 11 → Software, DirectComposition transparent desktop)
+          - **macOS**: \`p2l-player-v${VERSION}-macos-universal.dmg\`, \`p2l-player-v${VERSION}-macos-universal.tar.gz\` (Apple Silicon + Intel universal2, native Metal, Finder UTI associations)
+          - **Linux**: \`p2l-player-v${VERSION}-linux-x86_64.tar.gz\`, \`p2l-player-v${VERSION}-linux-aarch64.tar.gz\` (OpenGL 3.3 Core → Software; includes \`./install-desktop.sh\` for user-level MIME/desktop integration)
 
           > No Live2D Cubism SDK binaries are bundled. To load \`.moc3\` / \`.model3.json\` models, supply your own official \`Live2DCubismCore\` library via standard search paths or the in-app **Options** tab."
 
@@ -389,5 +567,5 @@ jobs:
         with:
           identifier: tsunehimatoi.p2l-player
           version: ${{ needs.prepare.outputs.version }}
-          installers-regex: '^p2l-player-v.*-windows-(x64|arm64)\.zip$'
+          installers-regex: '^p2l-player-v.*-windows-(x64|arm64)-setup\.exe$'
           token: ${{ secrets.WINGET_TOKEN }}

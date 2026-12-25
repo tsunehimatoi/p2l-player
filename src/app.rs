@@ -5,7 +5,8 @@ use crate::gfx::{
 use crate::grid::{GridLoaderPool, GridTileLoadMsg};
 use crate::i18n;
 use crate::player::{
-    self, DrawerTab, GpuAdapterOption, LoadedRig, ModelFileInfoSnapshot, PlayerState, ViewMode,
+    self, DrawerTab, FrameRateLimit, GpuAdapterOption, LoadedRig, ModelFileInfoSnapshot,
+    PlayerState, ViewMode,
 };
 use crate::scanner::{self, ModelEntry, ScanSummary};
 use crate::security;
@@ -128,6 +129,7 @@ pub struct PlayerApp {
 
     last_frame: Instant,
     last_inspector_sync: Instant,
+    next_frame_deadline: Option<Instant>,
     last_click_time: Instant,
     cursor_phys: Option<(f32, f32)>,
     press_origin: Option<(f32, f32)>,
@@ -216,6 +218,7 @@ impl PlayerApp {
             shutting_down: false,
             last_frame: Instant::now(),
             last_inspector_sync: Instant::now(),
+            next_frame_deadline: None,
             last_click_time: Instant::now() - Duration::from_secs(5),
             cursor_phys: None,
             press_origin: None,
@@ -1258,6 +1261,8 @@ impl PlayerApp {
     }
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
+        self.needs_redraw = false;
+        self.next_frame_deadline = None;
         let now = Instant::now();
         // Clamp single-frame dt spikes (e.g. right after file dialogs, window drags, or idle wakeups)
         // to <= 1/24s so animations and physics stay silky smooth without sudden lurches.
@@ -1365,6 +1370,7 @@ impl PlayerApp {
                 pixels_per_point: ppp,
                 background: self.state.background,
                 dark_theme: self.state.dark_theme,
+                vsync: self.state.frame_rate_limit.is_vsync(),
                 rig_draws: &rig_draws,
                 egui_textures_delta: &full_output.textures_delta,
                 egui_primitives: &primitives,
@@ -1429,7 +1435,10 @@ impl PlayerApp {
             }
         }
 
-        // Low-power residency scheduling.
+        // Low-power residency & frame-rate pacing:
+        // - Idle / empty / settled windows enter true OS Wait (~0% CPU, 0 wakeups/s).
+        // - Active animations respect FrameRateLimit (VSync / 60 / 120 / 240 via WaitUntil, or
+        //   Poll only when Uncapped or during a 1-frame immediate UI/upload burst).
         let egui_repaint = full_output
             .viewport_output
             .values()
@@ -1437,16 +1446,36 @@ impl PlayerApp {
             .min()
             .unwrap_or(Duration::MAX);
 
-        if self.needs_redraw || !telemetry.settled || egui_repaint <= Duration::from_millis(2) {
-            self.needs_redraw = false;
-            window.request_redraw();
-            event_loop.set_control_flow(ControlFlow::Poll);
-        } else {
-            let mut wait = Duration::from_millis(telemetry.next_wakeup_ms.min(5000) as u64);
-            if egui_repaint < wait {
-                wait = egui_repaint;
+        let frame_end = Instant::now();
+        match schedule_next_frame(
+            now,
+            frame_end,
+            self.needs_redraw,
+            telemetry.settled,
+            telemetry.next_wakeup_ms,
+            egui_repaint,
+            self.state.frame_rate_limit,
+        ) {
+            NextFrameSchedule::ImmediatePoll => {
+                self.needs_redraw = false;
+                self.next_frame_deadline = None;
+                window.request_redraw();
+                event_loop.set_control_flow(ControlFlow::Poll);
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(now + wait));
+            NextFrameSchedule::ImmediateVSync => {
+                self.needs_redraw = false;
+                self.next_frame_deadline = None;
+                window.request_redraw();
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            NextFrameSchedule::WaitUntil(deadline) => {
+                self.next_frame_deadline = Some(deadline);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            }
+            NextFrameSchedule::IdleSleep => {
+                self.next_frame_deadline = None;
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
         }
     }
 }
@@ -1628,13 +1657,24 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.shutting_down {
             return;
         }
         if self.needs_redraw {
+            self.next_frame_deadline = None;
             if let Some(w) = self.window.as_ref() {
                 w.request_redraw();
+            }
+        } else if let Some(deadline) = self.next_frame_deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                self.next_frame_deadline = None;
+                if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
+                }
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
             }
         }
         if self.inspector_needs_redraw {
@@ -1652,10 +1692,14 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
         // Route events belonging to the independent OS Inspector Window.
         if self.inspector_window.as_ref().is_some_and(|w| w.id() == id) {
             let Some(insp_win) = self.inspector_window.clone() else { return };
-            if let Some(ew) = self.inspector_egui_winit.as_mut() {
-                let resp = ew.on_window_event(&insp_win, &event);
-                if resp.repaint {
-                    self.inspector_needs_redraw = true;
+            // Never feed `RedrawRequested` into `egui_winit::on_window_event`, which returns
+            // `repaint = true` and would otherwise cause an infinite idle redraw spin.
+            if !matches!(event, WindowEvent::RedrawRequested) {
+                if let Some(ew) = self.inspector_egui_winit.as_mut() {
+                    let resp = ew.on_window_event(&insp_win, &event);
+                    if resp.repaint {
+                        self.inspector_needs_redraw = true;
+                    }
                 }
             }
             match event {
@@ -1736,12 +1780,19 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
             }
         }
 
-        let egui_consumed = if let Some(ew) = self.egui_winit.as_mut() {
-            let resp = ew.on_window_event(&window, &event);
-            if resp.repaint {
-                self.needs_redraw = true;
+        // Never feed `RedrawRequested` into `egui_winit::on_window_event`: in egui-winit 0.31 it
+        // returns `EventResponse { repaint: true }`, which previously forced `needs_redraw = true`
+        // on every frame and prevented idle/empty windows from ever sleeping.
+        let egui_consumed = if !matches!(event, WindowEvent::RedrawRequested) {
+            if let Some(ew) = self.egui_winit.as_mut() {
+                let resp = ew.on_window_event(&window, &event);
+                if resp.repaint {
+                    self.needs_redraw = true;
+                }
+                resp.consumed
+            } else {
+                false
             }
-            resp.consumed
         } else {
             false
         };
@@ -2080,6 +2131,62 @@ fn apply_inspector_backdrop(window: &Window) {
 #[cfg(not(target_os = "windows"))]
 fn apply_inspector_backdrop(_window: &Window) {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NextFrameSchedule {
+    ImmediatePoll,
+    ImmediateVSync,
+    WaitUntil(Instant),
+    IdleSleep,
+}
+
+fn schedule_next_frame(
+    frame_start: Instant,
+    frame_end: Instant,
+    burst_redraw: bool,
+    settled: bool,
+    next_wakeup_ms: u32,
+    egui_repaint: Duration,
+    limit: FrameRateLimit,
+) -> NextFrameSchedule {
+    if burst_redraw {
+        return NextFrameSchedule::ImmediatePoll;
+    }
+
+    let animating = !settled || egui_repaint <= Duration::from_millis(2);
+    if animating {
+        return match limit {
+            FrameRateLimit::Uncapped => NextFrameSchedule::ImmediatePoll,
+            FrameRateLimit::VSync => NextFrameSchedule::ImmediateVSync,
+            FrameRateLimit::Fps60 | FrameRateLimit::Fps120 | FrameRateLimit::Fps240 => {
+                let fps = limit.target_fps().unwrap_or(240).max(1);
+                let interval = Duration::from_nanos(1_000_000_000u64 / fps as u64);
+                let deadline = frame_start + interval;
+                if deadline <= frame_end {
+                    NextFrameSchedule::ImmediateVSync
+                } else {
+                    NextFrameSchedule::WaitUntil(deadline)
+                }
+            }
+        };
+    }
+
+    // Idle / settled window: sleep cleanly until the earliest finite wakeup (or indefinite OS Wait).
+    let mut wake: Option<Duration> = None;
+    if next_wakeup_ms < 60_000 {
+        wake = Some(Duration::from_millis(next_wakeup_ms as u64));
+    }
+    if egui_repaint < Duration::from_secs(3600) {
+        wake = Some(match wake {
+            Some(w) => w.min(egui_repaint),
+            None => egui_repaint,
+        });
+    }
+    match wake {
+        Some(w) => NextFrameSchedule::WaitUntil(frame_start + w),
+        None => NextFrameSchedule::IdleSleep,
+    }
+}
+
 /// Computes a safe physical `(x, y)` position for the independent Inspector Window:
 /// prefers right of `main_rect`, falls back to left of `main_rect`, and otherwise clamps strictly
 /// inside `monitor_bounds` (`(mon_x, mon_y, mon_w, mon_h)`) so maximized or edge-snapped windows
@@ -2118,7 +2225,12 @@ fn compute_inspector_spawn_pos(
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_inspector_spawn_pos, load_window_icon, WINDOW_ICON_PNG};
+    use super::{
+        compute_inspector_spawn_pos, load_window_icon, schedule_next_frame, NextFrameSchedule,
+        WINDOW_ICON_PNG,
+    };
+    use crate::player::FrameRateLimit;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn embedded_window_icon_decodes_to_valid_64x64_rgba() {
@@ -2127,6 +2239,32 @@ mod tests {
         assert_eq!(decoded.rgba.len(), 64 * 64 * 4);
         assert!(decoded.rgba.chunks_exact(4).any(|px| px[3] == 255));
         assert!(load_window_icon().is_some());
+    }
+
+    #[test]
+    fn empty_idle_window_enters_true_idle_sleep_and_capped_fps_uses_wait_until() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_micros(500);
+        // Empty settled window -> true OS Wait (0% CPU).
+        assert_eq!(
+            schedule_next_frame(t0, t1, false, true, u32::MAX, Duration::MAX, FrameRateLimit::Fps240),
+            NextFrameSchedule::IdleSleep
+        );
+        // Active animation @ 240 FPS -> WaitUntil(~4.16ms), NOT Poll.
+        assert!(matches!(
+            schedule_next_frame(t0, t1, false, false, 16, Duration::MAX, FrameRateLimit::Fps240),
+            NextFrameSchedule::WaitUntil(_)
+        ));
+        // Active animation @ VSync -> ImmediateVSync (Present(1,0) paces without Poll).
+        assert_eq!(
+            schedule_next_frame(t0, t1, false, false, 16, Duration::MAX, FrameRateLimit::VSync),
+            NextFrameSchedule::ImmediateVSync
+        );
+        // Uncapped -> ImmediatePoll.
+        assert_eq!(
+            schedule_next_frame(t0, t1, false, false, 16, Duration::MAX, FrameRateLimit::Uncapped),
+            NextFrameSchedule::ImmediatePoll
+        );
     }
 
     #[test]

@@ -140,6 +140,7 @@ pub struct GlRenderer {
     height: u32,
     adapter_label: String,
     first_present_done: bool,
+    vsync_enabled: bool,
     fast_exit: bool,
 }
 
@@ -383,6 +384,7 @@ impl GlRenderer {
             height: h,
             adapter_label: format!("{prefix} · {gpu_label}"),
             first_present_done: false,
+            vsync_enabled: false,
             fast_exit: false,
         })
     }
@@ -545,6 +547,15 @@ impl GlRenderer {
     }
 
     pub fn render(&mut self, params: RenderFrameParams<'_>) -> Result<bool, String> {
+        if params.vsync != self.vsync_enabled {
+            let interval = if params.vsync {
+                SwapInterval::Wait(NonZeroU32::new(1).unwrap())
+            } else {
+                SwapInterval::DontWait
+            };
+            let _ = self.surface.set_swap_interval(&self.context, interval);
+            self.vsync_enabled = params.vsync;
+        }
         let w = params.width.max(1);
         let h = params.height.max(1);
         if w != self.width || h != self.height {

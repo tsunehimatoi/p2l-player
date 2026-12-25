@@ -1339,10 +1339,11 @@ impl D3d11Renderer {
             }
         }
 
-        // 6. Present swapchain tear-free via DirectComposition without VBlank stall.
+        // 6. Present swapchain tear-free via DirectComposition (sync_interval=1 when VSync enabled).
         self.first_present_done = true;
+        let sync_interval = if params.vsync { 1 } else { 0 };
         unsafe {
-            let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
+            let _ = self.swap_chain.Present(sync_interval, DXGI_PRESENT(0));
         }
 
         for id in &params.egui_textures_delta.free {
