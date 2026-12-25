@@ -374,3 +374,20 @@ jobs:
           else
             gh release create "$TAG" "$RELEASE_DIR"/* --title "p2l-player ${TAG}" --notes "$NOTES" $PRE_FLAG
           fi
+
+  publish-winget:
+    name: Publish WinGet (tsunehimatoi.p2l-player)
+    needs: [prepare, publish]
+    if: >-
+      !cancelled() && needs.publish.result == 'success' &&
+      needs.prepare.outputs.prerelease != 'true' && vars.WINGET_PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Submit WinGet update PR
+        uses: vedantmgoyal9/winget-releaser@main
+        with:
+          identifier: tsunehimatoi.p2l-player
+          version: ${{ needs.prepare.outputs.version }}
+          installers-regex: '^p2l-player-v.*-windows-(x64|arm64)\.zip$'
+          token: ${{ secrets.WINGET_TOKEN }}
