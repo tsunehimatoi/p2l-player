@@ -6,13 +6,17 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(p2l_player_precompiled_metal_shaders)");
     println!("cargo:rerun-if-changed=src/gfx/shaders.hlsl");
     println!("cargo:rerun-if-changed=src/gfx/shaders.metal");
+    println!("cargo:rerun-if-changed=assets/icons/p2l-player.ico");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     match target_os.as_str() {
         "windows" => {
             #[cfg(target_os = "windows")]
-            if precompile_host_shaders() {
-                println!("cargo:rustc-cfg=p2l_player_precompiled_shaders");
+            {
+                if precompile_host_shaders() {
+                    println!("cargo:rustc-cfg=p2l_player_precompiled_shaders");
+                }
+                embed_windows_icon();
             }
         }
         "macos" => {
@@ -116,6 +120,89 @@ fn precompile_host_shaders() -> bool {
         }
     }
     true
+}
+
+#[cfg(target_os = "windows")]
+fn find_rc_exe() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    if Command::new("rc.exe")
+        .arg("/?")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok()
+    {
+        return Some(PathBuf::from("rc.exe"));
+    }
+
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86") => "x86",
+        _ => "x64",
+    };
+
+    let mut roots = Vec::new();
+    if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
+        roots.push(PathBuf::from(pf86).join("Windows Kits").join("10").join("bin"));
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        roots.push(PathBuf::from(pf).join("Windows Kits").join("10").join("bin"));
+    }
+
+    for bin_root in roots {
+        let Ok(entries) = std::fs::read_dir(&bin_root) else { continue };
+        let mut versions: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        versions.sort();
+        for ver in versions.into_iter().rev() {
+            let candidate = ver.join(arch).join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        let direct = bin_root.join(arch).join("rc.exe");
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn embed_windows_icon() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let Ok(out_dir) = std::env::var("OUT_DIR") else { return };
+    let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") else { return };
+    let ico_path = PathBuf::from(&manifest_dir).join("assets/icons/p2l-player.ico");
+    if !ico_path.is_file() {
+        return;
+    }
+    let Some(rc_exe) = find_rc_exe() else { return };
+
+    let rc_path = PathBuf::from(&out_dir).join("p2l_player_icon.rc");
+    let res_path = PathBuf::from(&out_dir).join("p2l_player_icon.res");
+    let escaped = ico_path.to_string_lossy().replace('\\', "/");
+    if std::fs::write(&rc_path, format!("1 ICON \"{escaped}\"\r\n")).is_err() {
+        return;
+    }
+
+    let ok = Command::new(rc_exe)
+        .args(["/nologo", "/fo"])
+        .arg(&res_path)
+        .arg(&rc_path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok && res_path.is_file() {
+        println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    }
 }
 
 #[cfg(target_os = "macos")]

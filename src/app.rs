@@ -10,7 +10,14 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
+use winit::window::{Icon, Window, WindowAttributes, WindowId, WindowLevel};
+
+const WINDOW_ICON_PNG: &[u8] = include_bytes!("../assets/icons/p2l-player-64.png");
+
+fn load_window_icon() -> Option<Icon> {
+    let decoded = p2l_runtime::png::decode(WINDOW_ICON_PNG)?;
+    Icon::from_rgba(decoded.rgba, decoded.width, decoded.height).ok()
+}
 
 #[derive(Clone, Debug)]
 pub struct LaunchConfig {
@@ -411,8 +418,10 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
             return;
         }
 
+        let window_icon = load_window_icon();
         let mut attrs = WindowAttributes::default()
             .with_title("p2l-player")
+            .with_window_icon(window_icon.clone())
             .with_inner_size(LogicalSize::new(720.0, 820.0))
             .with_decorations(!self.state.transparent_desktop)
             .with_window_level(if self.state.always_on_top {
@@ -430,7 +439,8 @@ impl ApplicationHandler<AppEvent> for PlayerApp {
             use winit::platform::windows::WindowAttributesExtWindows;
             attrs = attrs
                 .with_transparent(false)
-                .with_no_redirection_bitmap(true);
+                .with_no_redirection_bitmap(true)
+                .with_taskbar_icon(window_icon);
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -754,3 +764,17 @@ fn sync_native_titlebar_theme(window: &Window, dark: bool) {
 
 #[cfg(not(target_os = "windows"))]
 fn sync_native_titlebar_theme(_window: &Window, _dark: bool) {}
+
+#[cfg(test)]
+mod tests {
+    use super::{load_window_icon, WINDOW_ICON_PNG};
+
+    #[test]
+    fn embedded_window_icon_decodes_to_valid_64x64_rgba() {
+        let decoded = p2l_runtime::png::decode(WINDOW_ICON_PNG).expect("embedded PNG should decode");
+        assert_eq!((decoded.width, decoded.height), (64, 64));
+        assert_eq!(decoded.rgba.len(), 64 * 64 * 4);
+        assert!(decoded.rgba.chunks_exact(4).any(|px| px[3] == 255));
+        assert!(load_window_icon().is_some());
+    }
+}
