@@ -1,23 +1,22 @@
-<div align="center">
+<!-- lang: en zh ja ko -->
+<p align="right"><sub><a href="README.md">English</a> · <strong>中文</strong> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a></sub></p>
 
-<sub>[English](README.md) · **中文** · [한국어](README.ko.md) · [日本語](README.ja.md)</sub>
+# <img src="assets/icons/p2l-player.svg" alt="" width="34" align="absmiddle">&nbsp; p2l-player
 
-<img src="assets/icons/p2l-player.png" alt="p2l-player 图标" width="96">
+**轻量、极速的跨平台 Live2D（`.p2lrt` & Cubism）模型预览器与实时批量目录墙** —— 基于纯 Rust 运行时 [`p2l-runtime`](https://github.com/tsunehimatoi/p2l-runtime) 构建，是 [PSD2Live](https://github.com/tsunehimatoi/psd2live) 生态的独立轻量预览器。原生 GPU 硬件渲染、无边框透明桌面、多窗口预览与独立检查器，无需 JVM。
 
-# p2l-player
+[![Release](https://img.shields.io/github/v/release/tsunehimatoi/p2l-player?style=flat-square&label=%E7%89%88%E6%9C%AC&labelColor=1f2937&color=2563eb)](https://github.com/tsunehimatoi/p2l-player/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/tsunehimatoi/p2l-player/total?style=flat-square&label=%E4%B8%8B%E8%BD%BD&labelColor=1f2937&color=059669)](https://github.com/tsunehimatoi/p2l-player/releases)
+[![Stars](https://img.shields.io/github/stars/tsunehimatoi/p2l-player?style=flat-square&label=Stars&labelColor=1f2937&color=d97706)](https://github.com/tsunehimatoi/p2l-player/stargazers)
+[![License](https://img.shields.io/badge/MIT-475569?style=flat-square&label=%E8%AE%B8%E5%8F%AF&labelColor=1f2937)](LICENSE)<br>
+[![PSD2Live](https://img.shields.io/github/v/release/tsunehimatoi/psd2live?style=flat-square&logo=github&logoColor=white&label=PSD2Live%20%C2%B7%20%E7%BC%96%E8%BE%91%E5%99%A8&labelColor=1f2937&color=2563eb)](https://github.com/tsunehimatoi/psd2live)
+[![p2l-runtime](https://img.shields.io/github/v/release/tsunehimatoi/p2l-runtime?style=flat-square&logo=rust&logoColor=white&label=p2l-runtime%20%C2%B7%20%E8%BF%90%E8%A1%8C%E6%97%B6%20%28MIT%29&labelColor=1f2937&color=ea580c)](https://github.com/tsunehimatoi/p2l-runtime)
 
-**轻量、极速的跨平台 Live2D（`.p2lrt` & Cubism）模型预览器与批量目录浏览工具。**
-
-[![License: MIT](https://img.shields.io/badge/License-MIT-2563eb?style=flat-square&labelColor=1f2937)](LICENSE)
-[![Releases](https://img.shields.io/github/v/release/tsunehimatoi/p2l-player?style=flat-square&labelColor=1f2937&color=4ec9b0)](https://github.com/tsunehimatoi/p2l-player/releases)
-
-<br>
+[**下载**](https://github.com/tsunehimatoi/p2l-player/releases/latest) &nbsp;·&nbsp; [核心功能](#核心功能) &nbsp;·&nbsp; [性能参考](#性能参考) &nbsp;·&nbsp; [安装与关联](#安装与文件关联) &nbsp;·&nbsp; [平台与后端](#平台与渲染后端) &nbsp;·&nbsp; [命令行与快捷键](#命令行与快捷键) &nbsp;·&nbsp; [从源码构建](#从源码构建)
 
 <img src="assets/screenshots/showcase.jpg" alt="p2l-player 界面预览" width="100%">
 
 <sub>20 列实时模型墙（5,704 个模型 @ 494 FPS，第三方模型已打码）、独立单模型预览（996 FPS）、无边框透明桌面模式与独立原生 GPU 检查器窗口。</sub>
-
-</div>
 
 ---
 

@@ -1,23 +1,22 @@
-<div align="center">
+<!-- lang: en zh ja ko -->
+<p align="right"><sub><strong>English</strong> · <a href="README.zh.md">中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a></sub></p>
 
-<sub>**English** · [中文](README.zh.md) · [한국어](README.ko.md) · [日本語](README.ja.md)</sub>
+# <img src="assets/icons/p2l-player.svg" alt="" width="34" align="absmiddle">&nbsp; p2l-player
 
-<img src="assets/icons/p2l-player.png" alt="p2l-player icon" width="96">
+**Fast, lightweight cross-platform Live2D (`.p2lrt` & Cubism) viewer and live folder wall** — built in pure Rust on top of [`p2l-runtime`](https://github.com/tsunehimatoi/p2l-runtime) as part of the [PSD2Live](https://github.com/tsunehimatoi/psd2live) ecosystem. Hardware-accelerated GPU rendering, transparent desktop mode, multi-window preview, and independent inspector with zero JVM overhead.
 
-# p2l-player
+[![Release](https://img.shields.io/github/v/release/tsunehimatoi/p2l-player?style=flat-square&label=Release&labelColor=1f2937&color=2563eb)](https://github.com/tsunehimatoi/p2l-player/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/tsunehimatoi/p2l-player/total?style=flat-square&label=Downloads&labelColor=1f2937&color=059669)](https://github.com/tsunehimatoi/p2l-player/releases)
+[![Stars](https://img.shields.io/github/stars/tsunehimatoi/p2l-player?style=flat-square&label=Stars&labelColor=1f2937&color=d97706)](https://github.com/tsunehimatoi/p2l-player/stargazers)
+[![License](https://img.shields.io/badge/MIT-475569?style=flat-square&label=License&labelColor=1f2937)](LICENSE)<br>
+[![PSD2Live](https://img.shields.io/github/v/release/tsunehimatoi/psd2live?style=flat-square&logo=github&logoColor=white&label=PSD2Live%20%C2%B7%20Editor&labelColor=1f2937&color=2563eb)](https://github.com/tsunehimatoi/psd2live)
+[![p2l-runtime](https://img.shields.io/github/v/release/tsunehimatoi/p2l-runtime?style=flat-square&logo=rust&logoColor=white&label=p2l-runtime%20%C2%B7%20Runtime%20%28MIT%29&labelColor=1f2937&color=ea580c)](https://github.com/tsunehimatoi/p2l-runtime)
 
-**Fast, lightweight cross-platform Live2D (`.p2lrt` & Cubism) viewer and live folder wall.**
-
-[![License: MIT](https://img.shields.io/badge/License-MIT-2563eb?style=flat-square&labelColor=1f2937)](LICENSE)
-[![Releases](https://img.shields.io/github/v/release/tsunehimatoi/p2l-player?style=flat-square&labelColor=1f2937&color=4ec9b0)](https://github.com/tsunehimatoi/p2l-player/releases)
-
-<br>
+[**Download**](https://github.com/tsunehimatoi/p2l-player/releases/latest) &nbsp;·&nbsp; [Features](#features) &nbsp;·&nbsp; [Performance](#performance) &nbsp;·&nbsp; [Install](#install--file-associations) &nbsp;·&nbsp; [Platforms](#platforms--gpu-backends) &nbsp;·&nbsp; [CLI & Shortcuts](#cli--shortcuts) &nbsp;·&nbsp; [Build](#build-from-source)
 
 <img src="assets/screenshots/showcase.jpg" alt="p2l-player showcase" width="100%">
 
 <sub>20-column live folder wall (5,704 models @ 494 FPS, third-party models blurred), independent single-model preview (996 FPS), frameless transparent desktop mode, and standalone GPU Inspector windows.</sub>
-
-</div>
 
 ---
 
